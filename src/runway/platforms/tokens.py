@@ -250,6 +250,14 @@ class TokenStore:
                 continue
             if not isinstance(manifest, dict) or manifest.get("version") != 1:
                 continue
+            store_preserved = manifest.get("store_preserved")
+            key_preserved = manifest.get("key_preserved")
+            if not isinstance(store_preserved, bool) or not isinstance(key_preserved, bool):
+                continue
+            if store_preserved != (candidate / self.store_path.name).is_file():
+                continue
+            if key_preserved != (candidate / self.key_path.name).is_file():
+                continue
 
             compared_active_file = False
             matches = True

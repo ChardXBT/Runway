@@ -907,3 +907,39 @@ def test_complete_byte_copy_exists_before_first_active_unlink(
 
     assert recovery is not None
     assert checked_before_unlink
+
+
+def test_incomplete_stale_quarantine_is_not_reused_for_cleanup(tmp_path: Path) -> None:
+    secrets_dir = tmp_path / "secrets"
+    quarantine_root = secrets_dir / "quarantine"
+    stale = quarantine_root / "token-store-20260102T030405Z-stale00"
+    stale.mkdir(parents=True)
+    ciphertext = b"not-a-valid-fernet-blob"
+    store = TokenStore(secrets_dir)
+    store.store_path.write_bytes(ciphertext)
+    (stale / "platform-tokens.json").write_bytes(ciphertext)
+    (stale / "recovery.json").write_text(
+        """
+{
+  "version": 1,
+  "created_at": "2026-01-02T03:04:05Z",
+  "reason": "unreadable encrypted token store",
+  "store_preserved": true,
+  "key_preserved": true,
+  "note": "test fixture"
+}
+""".lstrip(),
+        encoding="utf-8",
+    )
+
+    recovery = store.quarantine_unreadable()
+
+    assert recovery is not None
+    assert recovery.quarantine_dir != stale
+    quarantined = _quarantine_dirs(secrets_dir)
+    assert len(quarantined) == 2
+    assert recovery.key_preserved is False
+    assert recovery.store_preserved is True
+    assert (recovery.quarantine_dir / "platform-tokens.json").read_bytes() == ciphertext
+    assert not (recovery.quarantine_dir / "token.key").exists()
+    assert (stale / "platform-tokens.json").read_bytes() == ciphertext
