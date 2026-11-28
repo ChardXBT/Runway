@@ -5,6 +5,7 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import os
 import secrets
 import shutil
@@ -21,7 +22,7 @@ from zoneinfo import ZoneInfo
 
 from PIL import Image
 from pydantic import BaseModel, Field
-from sqlalchemy import delete, desc, select, update
+from sqlalchemy import delete, desc, func, or_, select, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
@@ -144,6 +145,28 @@ INTERRUPTED_SUBMISSION_GRACE = timedelta(minutes=15)
 PUBLISHER_BROWSER_LEASE_TTL_SECONDS = 120.0
 PUBLISHER_BROWSER_LEASE_HEARTBEAT_SECONDS = 5.0
 PUBLISHER_BROWSER_LEASE_RETRY_SECONDS = 0.1
+PUBLISHER_BROWSER_LEASE_CLOCK_TOLERANCE_SECONDS = 1.0
+
+
+def _browser_lease_expiry_upper_bound(now_epoch: float) -> float:
+    return (
+        now_epoch
+        + PUBLISHER_BROWSER_LEASE_TTL_SECONDS
+        + PUBLISHER_BROWSER_LEASE_CLOCK_TOLERANCE_SECONDS
+    )
+
+
+def _live_browser_lease_expiry(value: object, now_epoch: float) -> bool:
+    """Return whether a database expiry can represent a live lease.
+
+    SQLite type affinity does not enforce the REAL column type, so a corrupt row can
+    contain text. Likewise no legitimate heartbeat can expire beyond one TTL in the
+    future; such rows would otherwise deadlock every publisher process forever.
+    """
+    if not isinstance(value, (int, float)) or not math.isfinite(value):
+        return False
+    expiry = float(value)
+    return now_epoch < expiry <= _browser_lease_expiry_upper_bound(now_epoch)
 
 
 class YouTubeBrowserAdapter(Protocol):
@@ -1212,10 +1235,18 @@ class YouTubeBrowserPublisher:
         while True:
             try:
                 with self.database.session() as session:
+                    now_epoch = time.time()
                     session.execute(
                         delete(PublisherBrowserLease).where(
                             PublisherBrowserLease.publisher == self.publisher_name,
-                            PublisherBrowserLease.expires_at_epoch <= time.time(),
+                            or_(
+                                PublisherBrowserLease.expires_at_epoch <= now_epoch,
+                                func.typeof(PublisherBrowserLease.expires_at_epoch).not_in(
+                                    ("integer", "real")
+                                ),
+                                PublisherBrowserLease.expires_at_epoch
+                                > _browser_lease_expiry_upper_bound(now_epoch),
+                            ),
                         )
                     )
                     now = datetime.now(UTC)
@@ -2010,7 +2041,8 @@ class YouTubeBrowserPublisher:
             active_lease = session.get(PublisherBrowserLease, self.publisher_name)
             leased_attempt_id = (
                 active_lease.attempt_id
-                if active_lease is not None and active_lease.expires_at_epoch > time.time()
+                if active_lease is not None
+                and _live_browser_lease_expiry(active_lease.expires_at_epoch, time.time())
                 else None
             )
             attempts = session.scalars(

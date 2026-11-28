@@ -14,7 +14,7 @@ from zoneinfo import ZoneInfo
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 from sqlalchemy.sql.dml import Update
 
@@ -1580,6 +1580,126 @@ async def test_expired_browser_lease_is_reclaimed_without_copying_crash_state(
 
     with database.session() as session:
         assert session.get(PublisherBrowserLease, publisher.publisher_name) is None
+
+
+def _insert_raw_browser_lease(
+    database: Database,
+    *,
+    publisher_name: str,
+    attempt_id: int,
+    expires_at_epoch: object,
+) -> None:
+    now = datetime.now(UTC).isoformat()
+    with database.session() as session:
+        session.execute(
+            text(
+                """
+                INSERT INTO publisher_browser_leases (
+                    publisher, owner_token, attempt_id, acquired_at, heartbeat_at, expires_at_epoch
+                ) VALUES (
+                    :publisher, :owner_token, :attempt_id, :acquired_at, :heartbeat_at, :expires
+                )
+                """
+            ),
+            {
+                "publisher": publisher_name,
+                "owner_token": "corrupt-fixture-owner",
+                "attempt_id": attempt_id,
+                "acquired_at": now,
+                "heartbeat_at": now,
+                "expires": expires_at_epoch,
+            },
+        )
+
+
+@pytest.mark.parametrize("corrupt_expiry", ["not-a-time", "far-future"])
+@pytest.mark.asyncio
+async def test_corrupt_browser_lease_expiry_does_not_deadlock_acquisition(
+    database: Database,
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+    corrupt_expiry: object,
+) -> None:
+    proposal_id = await _scheduled_proposal(database, settings)
+    monkeypatch.setattr(youtube_module, "PUBLISHER_BROWSER_LEASE_RETRY_SECONDS", 0.01)
+    publisher = YouTubeBrowserPublisher(
+        database,
+        _authorized_settings(settings),
+        FakeYouTubeAdapter(),
+    )
+    queued = publisher.queue_attempt(proposal_id)
+    attempt_id = int(queued["id"])
+    expiry = time.time() + 86400 if corrupt_expiry == "far-future" else corrupt_expiry
+    _insert_raw_browser_lease(
+        database,
+        publisher_name=publisher.publisher_name,
+        attempt_id=attempt_id,
+        expires_at_epoch=expiry,
+    )
+    acquired: list[BrowserPublishingLease] = []
+    errors: list[BaseException] = []
+
+    def wait_for_lease() -> None:
+        try:
+            acquired.append(publisher._acquire_browser_publishing_lease(attempt_id))
+        except BaseException as exc:  # keep remote assertion detail
+            errors.append(exc)
+
+    waiter = threading.Thread(target=wait_for_lease, daemon=True)
+    waiter.start()
+    await asyncio.to_thread(waiter.join, 1)
+    if waiter.is_alive():
+        with database.session() as session:
+            session.execute(
+                text("DELETE FROM publisher_browser_leases WHERE publisher = :publisher"),
+                {"publisher": publisher.publisher_name},
+            )
+        await asyncio.to_thread(waiter.join, 2)
+        if acquired:
+            acquired[0].release()
+        pytest.fail("corrupt browser lease expiry blocked acquisition")
+    assert not errors
+    assert len(acquired) == 1
+    acquired[0].release()
+
+
+@pytest.mark.parametrize("corrupt_expiry", ["not-a-time", "far-future"])
+@pytest.mark.asyncio
+async def test_corrupt_browser_lease_does_not_block_crash_recovery(
+    database: Database,
+    settings: Settings,
+    corrupt_expiry: object,
+) -> None:
+    proposal_id = await _scheduled_proposal(database, settings)
+    publisher = YouTubeBrowserPublisher(
+        database,
+        _authorized_settings(settings),
+        FakeYouTubeAdapter(),
+    )
+    queued = publisher.queue_attempt(proposal_id)
+    attempt_id = int(queued["id"])
+    _simulate_crash_mid_submit(database, attempt_id, proposal_id)
+    expiry = time.time() + 86400 if corrupt_expiry == "far-future" else corrupt_expiry
+    _insert_raw_browser_lease(
+        database,
+        publisher_name=publisher.publisher_name,
+        attempt_id=attempt_id,
+        expires_at_epoch=expiry,
+    )
+
+    other_database = Database(settings)
+    try:
+        other = YouTubeBrowserPublisher(
+            other_database,
+            _authorized_settings(settings),
+            FakeYouTubeAdapter(),
+        )
+        with database.session() as session:
+            assert other.recover_interrupted_attempts(session) == 1
+    finally:
+        other_database.engine.dispose()
+
+    assert publisher.attempt_status(attempt_id)["status"] == "submitted_unverified"
 
 
 @pytest.mark.asyncio
