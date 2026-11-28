@@ -11306,7 +11306,7 @@
     }
   },
   "contract_version": "runway-schema-contract-v1",
-  "fingerprint": "0000000000000000000000000000000000000000000000000000000000000000",
+  "fingerprint": "350e93182c345188cdd3af3092e9e8c05b19049d54a232d9835b710fff7e86e1",
   "migration": "0014_job_ownership_leases",
   "table_count": 66
 }
