@@ -337,7 +337,7 @@ class TokenStore:
     def prune_except(self, keep_refs: set[str]) -> int:
         """Remove unreferenced token entries and return how many were removed."""
         with self.locked():
-            fernet = Fernet(self._load_key())
+            fernet = self._fernet()
             payload = self._read_store(fernet)
             stale_refs = [token_ref for token_ref in payload if token_ref not in keep_refs]
             if not stale_refs:

@@ -476,6 +476,24 @@ def test_quarantine_manifest_failure_rolls_back_active_material(
     assert len(_quarantine_dirs(secrets_dir)) == 1
 
 
+def test_prune_with_malformed_key_raises_token_store_error_without_quarantine(
+    tmp_path: Path,
+) -> None:
+    secrets_dir = tmp_path / "secrets"
+    store = TokenStore(secrets_dir)
+    store.store(store.new_token_ref(), _token())
+    original_blob = store.store_path.read_bytes()
+    malformed_key = b"not-a-valid-fernet-key\n"
+    store.key_path.write_bytes(malformed_key)
+
+    with pytest.raises(TokenStoreError, match="malformed"):
+        store.prune_except(set())
+
+    assert store.store_path.read_bytes() == original_blob
+    assert store.key_path.read_bytes() == malformed_key
+    assert _quarantine_dirs(secrets_dir) == []
+
+
 def test_explicit_quarantine_leaves_a_healthy_store_untouched(tmp_path: Path) -> None:
     secrets_dir = tmp_path / "secrets"
     store = TokenStore(secrets_dir)
