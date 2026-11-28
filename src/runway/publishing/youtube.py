@@ -1590,33 +1590,33 @@ class YouTubeBrowserPublisher:
     ) -> PublishResult:
         validate_database_id(attempt_id, name="attempt_id")
         self._require_enabled()
-        lease = await asyncio.to_thread(
-            self._acquire_browser_publishing_lease,
-            attempt_id,
-        )
+        if not self._confirm_lock.acquire(blocking=False):
+            raise ValueError("another YouTube scheduling confirmation is already running")
+        lease: BrowserPublishingLease | None = None
         try:
-            if not self._confirm_lock.acquire(blocking=False):
-                raise ValueError("another YouTube scheduling confirmation is already running")
+            lease = await asyncio.to_thread(
+                self._acquire_browser_publishing_lease,
+                attempt_id,
+            )
+            post = self._consume_confirmation(
+                attempt_id,
+                confirmation_token=confirmation_token,
+                confirmation_phrase=confirmation_phrase,
+            )
             try:
-                post = self._consume_confirmation(
-                    attempt_id,
-                    confirmation_token=confirmation_token,
-                    confirmation_phrase=confirmation_phrase,
-                )
-                try:
-                    receipt = await self.adapter.schedule(post)
-                except Exception as exc:
-                    self._record_failure(attempt_id, str(exc))
-                    raise
-                if not receipt.submitted:
-                    detail = "publisher adapter returned without a confirmed submission attempt"
-                    self._record_failure(attempt_id, detail)
-                    raise RuntimeError(detail)
-                return self._record_receipt(attempt_id, receipt)
-            finally:
-                self._confirm_lock.release()
+                receipt = await self.adapter.schedule(post)
+            except Exception as exc:
+                self._record_failure(attempt_id, str(exc))
+                raise
+            if not receipt.submitted:
+                detail = "publisher adapter returned without a confirmed submission attempt"
+                self._record_failure(attempt_id, detail)
+                raise RuntimeError(detail)
+            return self._record_receipt(attempt_id, receipt)
         finally:
-            lease.release()
+            if lease is not None:
+                lease.release()
+            self._confirm_lock.release()
 
     def queue_attempt(
         self,
