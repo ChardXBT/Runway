@@ -14,6 +14,7 @@ from runway.captions.preference_models import (
 )
 from runway.config import Settings
 from runway.db.base import Database
+from runway.db.identifiers import DatabaseId
 from runway.db.models import (
     BlindStudy,
     FeedbackSignal,
@@ -38,14 +39,16 @@ def build_intelligence_router(database: Database, settings: Settings) -> APIRout
         return asyncio.run(AnalysisService(database, settings).analyze_history(resume=resume))
 
     @router.get("/annotations/{post_id}")
-    def annotation(post_id: int) -> dict[str, object]:
+    def annotation(post_id: DatabaseId) -> dict[str, object]:
         try:
             return AnalysisService(database, settings).effective_annotation(post_id)
         except LookupError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @router.patch("/annotations/{post_id}")
-    def correct_annotation(post_id: int, payload: AnnotationCorrectionRequest) -> dict[str, object]:
+    def correct_annotation(
+        post_id: DatabaseId, payload: AnnotationCorrectionRequest
+    ) -> dict[str, object]:
         try:
             return AnalysisService(database, settings).review_annotation(
                 post_id,
@@ -58,8 +61,11 @@ def build_intelligence_router(database: Database, settings: Settings) -> APIRout
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @router.get("/catalog/{post_id}/similar")
-    def similar_posts(post_id: int) -> list[dict[str, object]]:
-        return AnalysisService(database, settings).similar_posts(post_id)
+    def similar_posts(post_id: DatabaseId) -> list[dict[str, object]]:
+        try:
+            return AnalysisService(database, settings).similar_posts(post_id)
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @router.get("/profiles")
     def profiles() -> list[dict[str, object]]:
@@ -212,7 +218,7 @@ def build_intelligence_router(database: Database, settings: Settings) -> APIRout
         }
 
     @router.get("/profiles/{profile_id}")
-    def profile_detail(profile_id: int) -> dict[str, object]:
+    def profile_detail(profile_id: DatabaseId) -> dict[str, object]:
         try:
             return StyleProfileService(database, settings).detail(profile_id)
         except LookupError as exc:

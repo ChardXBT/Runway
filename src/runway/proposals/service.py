@@ -18,6 +18,7 @@ from runway.captions.feedback import CaptionFeedbackService
 from runway.captions.service import CaptionService
 from runway.config import Settings
 from runway.db.base import Database
+from runway.db.identifiers import validate_database_id
 from runway.db.models import (
     CandidateImage,
     CaptionFeedback,
@@ -422,6 +423,10 @@ class ProposalService:
     ) -> dict[str, object] | None:
         if proposal_id is not None and exclude_id is not None:
             raise ValueError("choose a requested proposal or an excluded proposal, not both")
+        if proposal_id is not None:
+            validate_database_id(proposal_id, name="proposal_id")
+        if exclude_id is not None:
+            validate_database_id(exclude_id, name="exclude_id")
         with self.database.session() as session:
             channel_id = self._channel_id(session)
             statement = (
@@ -472,11 +477,13 @@ class ProposalService:
         return max(dates, default=tomorrow - timedelta(days=1)) + timedelta(days=1)
 
     def detail(self, proposal_id: int) -> dict[str, object]:
+        validate_database_id(proposal_id, name="proposal_id")
         with self.database.session() as session:
             proposal = self._get(session, proposal_id)
             return self._proposal_dict(session, proposal, include_events=True)
 
     def generation_status(self, run_id: int) -> dict[str, object]:
+        validate_database_id(run_id, name="run_id")
         with self.database.session() as session:
             channel_id = self._channel_id(session)
             run = session.scalar(
@@ -612,6 +619,8 @@ class ProposalService:
         }
 
     def next_available_slot(self, *, exclude_proposal_id: int | None = None) -> datetime:
+        if exclude_proposal_id is not None:
+            validate_database_id(exclude_proposal_id, name="exclude_proposal_id")
         timezone_name, default_time = self._schedule_config()
         timezone = ZoneInfo(timezone_name)
         now = datetime.now(timezone)
@@ -656,6 +665,7 @@ class ProposalService:
         note: str | None = None,
         image_verdict: str | None = None,
     ) -> dict[str, object]:
+        validate_database_id(proposal_id, name="proposal_id")
         cleaned = caption.strip()
         if not cleaned:
             raise ValueError("final caption cannot be empty")
@@ -724,6 +734,7 @@ class ProposalService:
         return self.detail(proposal_id)
 
     def select_alternative(self, proposal_id: int, index: int) -> dict[str, object]:
+        validate_database_id(proposal_id, name="proposal_id")
         decision_event_id: int | None = None
         with self.database.session() as session:
             proposal = self._get(session, proposal_id)
@@ -786,6 +797,7 @@ class ProposalService:
         return self.detail(proposal_id)
 
     def approve(self, proposal_id: int) -> dict[str, object]:
+        validate_database_id(proposal_id, name="proposal_id")
         decision_event_id: int | None = None
         with self._schedule_lock:
             scheduled_for = self.next_available_slot(exclude_proposal_id=proposal_id)
@@ -884,6 +896,7 @@ class ProposalService:
         look unsuccessful to the operator.
         """
 
+        validate_database_id(proposal_id, name="proposal_id")
         cleaned = final_caption.strip()
         if not cleaned:
             raise ValueError("proposal cannot be accepted without a final caption")
@@ -1073,6 +1086,7 @@ class ProposalService:
         reason_codes: list[str] | None = None,
         image_verdict: str | None = None,
     ) -> dict[str, object]:
+        validate_database_id(proposal_id, name="proposal_id")
         inferred_reasons = reason_codes or self._reason_codes(reason)
         # A validation failure must not commit the rejection without its
         # corresponding learning signal.
@@ -1149,6 +1163,7 @@ class ProposalService:
         image_verdict: str | None = None,
         note: str | None = None,
     ) -> dict[str, object]:
+        validate_database_id(proposal_id, name="proposal_id")
         with self.database.session() as session:
             proposal = self._get(session, proposal_id)
             event = self._event(
@@ -1190,6 +1205,7 @@ class ProposalService:
         return self.detail(proposal_id)
 
     def review_rights(self, proposal_id: int, decision: str) -> dict[str, object]:
+        validate_database_id(proposal_id, name="proposal_id")
         if decision not in {"accepted_for_proposal", "blocked"}:
             raise ValueError("rights decision must be accepted_for_proposal or blocked")
         with self.database.session() as session:
@@ -1218,6 +1234,7 @@ class ProposalService:
         return self.detail(proposal_id)
 
     async def regenerate_captions(self, proposal_id: int) -> dict[str, object]:
+        validate_database_id(proposal_id, name="proposal_id")
         with self.database.session() as session:
             proposal = self._get(session, proposal_id)
             self._require_status(
@@ -1302,6 +1319,9 @@ class ProposalService:
     async def replace_image(
         self, proposal_id: int, candidate_id: int | None = None
     ) -> dict[str, object]:
+        validate_database_id(proposal_id, name="proposal_id")
+        if candidate_id is not None:
+            validate_database_id(candidate_id, name="candidate_id")
         with self.database.session() as session:
             proposal = self._get(session, proposal_id)
             self._require_status(
@@ -1471,6 +1491,7 @@ class ProposalService:
         return self.detail(proposal_id)
 
     def reschedule(self, proposal_id: int, new_date: date) -> dict[str, object]:
+        validate_database_id(proposal_id, name="proposal_id")
         timezone_name, default_time = self._schedule_config()
         planned = self._planned_datetime(new_date, timezone_name, default_time).isoformat()
         with self.database.session() as session:
@@ -1510,6 +1531,7 @@ class ProposalService:
     def correct_candidate_metadata(
         self, proposal_id: int, fields: dict[str, object]
     ) -> dict[str, object]:
+        validate_database_id(proposal_id, name="proposal_id")
         allowed = {"franchise", "characters", "scene_archetype", "composition", "emotion"}
         if set(fields) - allowed:
             raise ValueError("metadata correction contains unsupported fields")
@@ -1604,6 +1626,7 @@ class ProposalService:
         return get_channel(session, self.settings.channel_handle).id
 
     def _get(self, session: Session, proposal_id: int) -> Proposal:
+        validate_database_id(proposal_id, name="proposal_id")
         proposal = session.scalar(
             select(Proposal).where(
                 Proposal.id == proposal_id,
