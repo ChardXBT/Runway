@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import multiprocessing
+import sqlite3
 import threading
 import traceback
 from datetime import UTC, datetime, timedelta
@@ -2915,6 +2917,21 @@ async def test_unverified_post_can_be_verified_after_its_slot_is_close_or_past(
         media = session.get(MediaAsset, candidate.media_asset_id)
         assert media is not None
         image_path = settings.resolved_data_dir / media.local_path
+        attempt = session.get(PublishAttempt, int(queued["id"]))
+        assert attempt is not None
+        # Make the fixture represent an attempt originally submitted for the past
+        # slot; verification must not re-apply the pre-submission five-minute gate.
+        image_sha256 = hashlib.sha256(image_path.read_bytes()).hexdigest()
+        attempt.planned_publish_at = past_slot.isoformat()
+        attempt.payload_hash = publisher._payload_hash(
+            PreparedPost(
+                proposal_id=proposal_id,
+                planned_publish_at=past_slot.isoformat(),
+                caption=proposal.final_caption,
+                local_image_path=str(image_path),
+            ),
+            image_sha256,
+        )
     image_path.unlink()
 
     adapter.verify_receipt = BrowserScheduleReceipt(
@@ -2964,6 +2981,97 @@ async def test_verify_still_rejects_a_timestamp_outside_the_channel_timezone(
     with pytest.raises(ValueError, match="only a submitted YouTube action can be verified"):
         await publisher.verify_scheduled_post(proposal_id)
     assert adapter.verify_calls == []
+
+
+@pytest.mark.asyncio
+async def test_verification_write_transaction_excludes_a_replacement_commit(
+    database: Database,
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    proposal_id = await _scheduled_proposal(database, settings)
+    authorized = _authorized_settings(settings)
+    adapter = FakeYouTubeAdapter()
+    adapter.schedule_receipt = BrowserScheduleReceipt(
+        submitted=True,
+        verified=False,
+        detail="Original submission may have succeeded; verification was inconclusive.",
+    )
+    publisher = YouTubeBrowserPublisher(database, authorized, adapter)
+    queued = publisher.queue_attempt(proposal_id)
+    result = await publisher.process_queued_attempt(int(queued["id"]))
+    assert result.status == "publish_unverified"
+    _post, lineage = publisher._verification_post(proposal_id)
+    receipt = BrowserScheduleReceipt(
+        submitted=True,
+        verified=True,
+        external_id="Ugverification-wins-race",
+        external_url="https://www.youtube.com/post/Ugverification-wins-race",
+        screenshot_paths=["verification-wins-race.png"],
+        detail="Manual verification evidence for the current attempt.",
+    )
+    competitor: dict[str, object] = {"attempted": False, "committed": False, "error": None}
+    original_execute = Session.execute
+
+    def insert_replacement() -> None:
+        competitor["attempted"] = True
+        connection = sqlite3.connect(settings.database_path, timeout=0)
+        try:
+            now = datetime.now(UTC).isoformat()
+            connection.execute(
+                """
+                INSERT INTO publish_attempts (
+                    proposal_id, publisher, status, confirmation_token_hash, payload_hash,
+                    planned_publish_at, screenshot_paths_json, prepared_at, expires_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    proposal_id,
+                    publisher.publisher_name,
+                    "queued",
+                    "f" * 64,
+                    "e" * 64,
+                    "2030-01-01T10:00:00-05:00",
+                    "[]",
+                    now,
+                    now,
+                ),
+            )
+            connection.commit()
+            competitor["committed"] = True
+        except sqlite3.Error as exc:
+            competitor["error"] = f"{type(exc).__name__}: {exc}"
+            connection.rollback()
+        finally:
+            connection.close()
+
+    def execute(session: Session, statement: Any, *args: Any, **kwargs: Any) -> Any:
+        result = original_execute(session, statement, *args, **kwargs)
+        if (
+            not competitor["attempted"]
+            and isinstance(statement, Update)
+            and statement.table == PublishAttempt.__table__
+        ):
+            insert_replacement()
+        return result
+
+    monkeypatch.setattr(Session, "execute", execute)
+    final_status, detail = publisher._record_verification_outcome(proposal_id, receipt, lineage)
+
+    assert competitor["attempted"] is True
+    assert competitor["committed"] is False
+    assert "locked" in str(competitor["error"]).lower()
+    assert final_status == "externally_scheduled"
+    assert detail == receipt.detail
+    with database.session() as session:
+        proposal = session.get(Proposal, proposal_id)
+        assert proposal is not None
+        assert proposal.status == "externally_scheduled"
+        assert proposal.external_post_id == "Ugverification-wins-race"
+        attempts = session.scalars(
+            select(PublishAttempt).where(PublishAttempt.proposal_id == proposal_id)
+        ).all()
+        assert [attempt.id for attempt in attempts] == [int(queued["id"])]
 
 
 class _ControlledFailureScheduleAdapter(FakeYouTubeAdapter):
@@ -3202,6 +3310,61 @@ async def test_manual_verification_payload_mismatch_is_late_even_without_replace
         assert details["expected_payload_hash"] == attempt_payload_hash
         assert details["current_payload_hash"] == attempt_payload_hash
         assert details["checked_payload_hash"] != attempt_payload_hash
+
+
+@pytest.mark.asyncio
+async def test_manual_verification_payload_mismatch_is_late_when_image_is_missing(
+    database: Database,
+    settings: Settings,
+) -> None:
+    proposal_id = await _scheduled_proposal(database, settings)
+    authorized = _authorized_settings(settings)
+    adapter = FakeYouTubeAdapter()
+    adapter.schedule_receipt = BrowserScheduleReceipt(
+        submitted=True,
+        verified=False,
+        detail="Original submission may have succeeded; verification was inconclusive.",
+    )
+    publisher = YouTubeBrowserPublisher(database, authorized, adapter)
+    queued = publisher.queue_attempt(proposal_id)
+    result = await publisher.process_queued_attempt(int(queued["id"]))
+    assert result.status == "publish_unverified"
+    with database.session() as session:
+        proposal = session.get(Proposal, proposal_id)
+        assert proposal is not None
+        proposal.final_caption = f"{proposal.final_caption} edited outside Lineup"
+        candidate = session.get(CandidateImage, proposal.candidate_image_id)
+        assert candidate is not None
+        media = session.get(MediaAsset, candidate.media_asset_id)
+        assert media is not None
+        image_path = settings.resolved_data_dir / media.local_path
+    image_path.unlink()
+
+    adapter.verify_receipt = BrowserScheduleReceipt(
+        submitted=True,
+        verified=True,
+        external_id="Ugmissing-image-drift",
+        external_url="https://www.youtube.com/post/Ugmissing-image-drift",
+        screenshot_paths=["missing-image-drift.png"],
+        detail="Manual verification evidence for a drifted payload.",
+    )
+    verification = await publisher.verify_scheduled_post(proposal_id)
+
+    assert verification.verified is True
+    assert verification.status == "publish_unverified"
+    assert "stale" in verification.detail
+    with database.session() as session:
+        proposal = session.get(Proposal, proposal_id)
+        assert proposal is not None
+        assert proposal.status == "publish_unverified"
+        assert proposal.external_post_id is None
+        evidence_events = session.scalars(
+            select(AuditEvent).where(AuditEvent.event_type == "youtube_late_verification")
+        ).all()
+        assert len(evidence_events) == 1
+        details = json.loads(evidence_events[0].details_json)
+        assert details["stale_reason"] == "checked_payload_mismatch"
+        assert details["checked_payload_hash"] != details["expected_payload_hash"]
 
 
 @pytest.mark.asyncio

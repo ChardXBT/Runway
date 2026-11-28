@@ -127,7 +127,7 @@ class VerificationLineage:
 
     attempt_id: int
     attempt_payload_hash: str
-    checked_payload_hash: str
+    checked_payload_hash: str | None
 
 
 class StalePublishAttempt(ValueError):
@@ -2298,6 +2298,8 @@ class YouTubeBrowserPublisher:
                 stale_reason = "attempt_lineage_missing"
             elif current_attempt.id != lineage.attempt_id:
                 stale_reason = "attempt_lineage_changed"
+            elif lineage.checked_payload_hash is None:
+                stale_reason = "checked_payload_unavailable"
             elif not hmac.compare_digest(
                 lineage.checked_payload_hash,
                 lineage.attempt_payload_hash,
@@ -2594,10 +2596,16 @@ class YouTubeBrowserPublisher:
                 caption=proposal.final_caption,
                 local_image_path=local_image_path,
             )
+            if image_sha256 is None and media is not None:
+                # Verification is read-only and does not need the image bytes. When
+                # the local file has been removed after submission, the content hash
+                # recorded for the media asset still binds the checked caption and
+                # schedule slot to the payload that was submitted. Never substitute
+                # the attempt hash itself here: doing so would hide caption or slot
+                # drift exactly when the file needed to recompute it is unavailable.
+                image_sha256 = media.sha256
             checked_payload_hash = (
-                self._payload_hash(post, image_sha256)
-                if image_sha256 is not None
-                else attempt.payload_hash
+                self._payload_hash(post, image_sha256) if image_sha256 is not None else None
             )
             return post, VerificationLineage(
                 attempt_id=attempt.id,
