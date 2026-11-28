@@ -209,6 +209,25 @@ def test_store_quarantines_blob_when_key_is_missing(tmp_path: Path) -> None:
     assert replacement.access_token == "replacement-after-key-loss"
 
 
+def test_store_quarantines_blob_and_empty_key_file(tmp_path: Path) -> None:
+    secrets_dir = tmp_path / "secrets"
+    store = TokenStore(secrets_dir)
+    store.store(store.new_token_ref(), _token())
+    original_blob = store.store_path.read_bytes()
+    store.key_path.write_bytes(b"")
+
+    replacement_ref = store.new_token_ref()
+    store.store(replacement_ref, TokenSet(access_token="replacement-after-empty-key"))
+
+    quarantined = _quarantine_dirs(secrets_dir)
+    assert len(quarantined) == 1
+    assert (quarantined[0] / "platform-tokens.json").read_bytes() == original_blob
+    assert (quarantined[0] / "token.key").read_bytes() == b""
+    replacement = store.load(replacement_ref)
+    assert replacement is not None
+    assert replacement.access_token == "replacement-after-empty-key"
+
+
 def test_store_quarantines_blob_and_wrong_key_together(tmp_path: Path) -> None:
     secrets_dir = tmp_path / "secrets"
     store = TokenStore(secrets_dir)
@@ -398,6 +417,37 @@ def test_partial_quarantine_move_failure_rolls_back_active_material(
     assert store.store_path.read_bytes() == tampered_blob
     assert store.key_path.read_bytes() == original_key
     assert _quarantine_dirs(secrets_dir) == []
+
+
+def test_quarantine_manifest_failure_rolls_back_active_material(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    secrets_dir = tmp_path / "secrets"
+    store = TokenStore(secrets_dir)
+    store.store(store.new_token_ref(), _token())
+    original_key = store.key_path.read_bytes()
+    tampered_blob = _tamper_store_blob(store)
+    original_replace = os.replace
+
+    def fail_manifest_move(source, destination):
+        if Path(destination).name == "recovery.json":
+            raise OSError("simulated manifest move failure")
+        return original_replace(source, destination)
+
+    monkeypatch.setattr(os, "replace", fail_manifest_move)
+
+    with pytest.raises(OSError, match="simulated manifest move failure"):
+        store.quarantine_unreadable()
+
+    assert store.store_path.read_bytes() == tampered_blob
+    assert store.key_path.read_bytes() == original_key
+    assert _quarantine_dirs(secrets_dir) == []
+
+    monkeypatch.undo()
+    recovery = store.quarantine_unreadable()
+    assert recovery is not None
+    assert len(_quarantine_dirs(secrets_dir)) == 1
 
 
 def test_explicit_quarantine_leaves_a_healthy_store_untouched(tmp_path: Path) -> None:

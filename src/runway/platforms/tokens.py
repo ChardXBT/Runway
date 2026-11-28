@@ -204,35 +204,35 @@ class TokenStore:
                 key_preserved = True
                 if sys.platform != "win32":
                     os.chmod(destination, 0o600)
+            manifest = {
+                "version": 1,
+                "created_at": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+                "reason": reason,
+                "store_preserved": store_preserved,
+                "key_preserved": key_preserved,
+                "note": (
+                    "Encrypted token-store material quarantined for owner recovery; "
+                    "no plaintext tokens are stored in this manifest."
+                ),
+            }
+            fd, temp_name = tempfile.mkstemp(dir=quarantine_dir, prefix="recovery-", suffix=".json")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    handle.write(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+                os.replace(temp_name, quarantine_dir / "recovery.json")
+            except BaseException:
+                Path(temp_name).unlink(missing_ok=True)
+                raise
         except BaseException:
-            # A partial move must not strand the active store in a worse state.
-            # Roll back what can be rolled back; anything that cannot be moved
-            # back remains preserved in quarantine rather than being deleted.
+            # A partial move or manifest failure must not strand the active store
+            # in a worse state. Roll back what can be rolled back; anything that
+            # cannot be moved back remains preserved in quarantine rather than
+            # being deleted.
             for source, destination in reversed(moved):
                 with suppress(OSError):
                     os.replace(destination, source)
             with suppress(OSError):
                 quarantine_dir.rmdir()
-            raise
-
-        manifest = {
-            "version": 1,
-            "created_at": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
-            "reason": reason,
-            "store_preserved": store_preserved,
-            "key_preserved": key_preserved,
-            "note": (
-                "Encrypted token-store material quarantined for owner recovery; "
-                "no plaintext tokens are stored in this manifest."
-            ),
-        }
-        fd, temp_name = tempfile.mkstemp(dir=quarantine_dir, prefix="recovery-", suffix=".json")
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
-            os.replace(temp_name, quarantine_dir / "recovery.json")
-        except BaseException:
-            Path(temp_name).unlink(missing_ok=True)
             raise
         return TokenStoreRecovery(
             quarantine_dir=quarantine_dir,
