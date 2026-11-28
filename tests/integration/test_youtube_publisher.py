@@ -26,7 +26,7 @@ from runway.db.base import Database
 from runway.db.models import AuditEvent, CandidateImage, MediaAsset, Proposal, PublishAttempt
 from runway.db.repositories import get_channel
 from runway.discovery.service import DiscoveryService
-from runway.domain.enums import PublishAttemptStatus
+from runway.domain.enums import ProposalStatus, PublishAttemptStatus
 from runway.intelligence.profile import StyleProfileService
 from runway.proposals.service import ProposalService
 from runway.publishing.base import PreparedPost, PublisherSessionStatus
@@ -2762,6 +2762,125 @@ async def test_receipt_winning_during_human_verification_is_never_overwritten(
             )
         ).all()
         assert any("human outcome" in event.details_json for event in outcome_events)
+
+
+@pytest.mark.asyncio
+async def test_receipt_commit_before_verification_write_does_not_use_stale_sqlite_snapshot(
+    database: Database,
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    proposal_id = await _scheduled_proposal(database, settings)
+    authorized = _authorized_settings(settings)
+    adapter = FakeYouTubeAdapter()
+    adapter.verify_receipt = _outcome_receipt(verified=True, label="human")
+    publisher = YouTubeBrowserPublisher(database, authorized, adapter)
+    queued = publisher.queue_attempt(proposal_id)
+    attempt_id = int(queued["id"])
+    _mark_attempt_stale_submitting(database, attempt_id, proposal_id)
+    verification_write_ready = threading.Event()
+    competitor_done = threading.Event()
+    competitor_errors: list[str] = []
+    original_transition = YouTubeBrowserPublisher._conditional_attempt_transition
+
+    def gated_transition(self: YouTubeBrowserPublisher, *args: Any, **kwargs: Any) -> bool:
+        if not verification_write_ready.is_set():
+            verification_write_ready.set()
+            assert competitor_done.wait(timeout=10)
+        return original_transition(self, *args, **kwargs)
+
+    def receipt_wins_before_verification_write() -> None:
+        try:
+            assert verification_write_ready.wait(timeout=10)
+            other_database, other = _independent_publisher(settings)
+            try:
+                other._record_receipt(
+                    attempt_id,
+                    _outcome_receipt(verified=True, label="browser"),
+                )
+            finally:
+                other_database.engine.dispose()
+        except BaseException:
+            competitor_errors.append(traceback.format_exc())
+        finally:
+            competitor_done.set()
+
+    monkeypatch.setattr(
+        YouTubeBrowserPublisher,
+        "_conditional_attempt_transition",
+        gated_transition,
+    )
+    competitor = threading.Thread(target=receipt_wins_before_verification_write)
+    competitor.start()
+    try:
+        verification = await publisher.verify_scheduled_post(proposal_id)
+    finally:
+        competitor_done.set()
+        competitor.join(timeout=10)
+
+    assert not competitor.is_alive()
+    assert competitor_errors == []
+    assert verification.status == "externally_scheduled"
+    assert publisher.attempt_status(attempt_id)["status"] == "verified"
+    with database.session() as session:
+        proposal = session.get(Proposal, proposal_id)
+        attempt = session.get(PublishAttempt, attempt_id)
+        late_verification = session.scalars(
+            select(AuditEvent).where(AuditEvent.event_type == "youtube_late_verification")
+        ).all()
+    assert proposal is not None
+    assert proposal.external_post_id == "Ugbrowser"
+    assert attempt is not None
+    assert attempt.external_id == "Ugbrowser"
+    assert len(late_verification) == 1
+    assert "human outcome" in late_verification[0].details_json
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "committed_status",
+    [
+        ProposalStatus.PUBLISHED,
+        ProposalStatus.PUBLISH_FAILED,
+        ProposalStatus.CANCELLED,
+    ],
+)
+async def test_receipt_settles_attempt_without_overwriting_newer_committed_proposal_state(
+    database: Database,
+    settings: Settings,
+    committed_status: ProposalStatus,
+) -> None:
+    proposal_id = await _scheduled_proposal(database, settings)
+    authorized = _authorized_settings(settings)
+    publisher = YouTubeBrowserPublisher(database, authorized, FakeYouTubeAdapter())
+    queued = publisher.queue_attempt(proposal_id)
+    attempt_id = int(queued["id"])
+    _mark_attempt_stale_submitting(database, attempt_id, proposal_id)
+    with database.session() as session:
+        proposal = session.get(Proposal, proposal_id)
+        assert proposal is not None
+        proposal.status = committed_status.value
+
+    result = publisher._record_receipt(
+        attempt_id,
+        _outcome_receipt(verified=True, label="browser"),
+    )
+
+    assert result.status == committed_status.value
+    assert publisher.attempt_status(attempt_id)["status"] == "verified"
+    with database.session() as session:
+        proposal = session.get(Proposal, proposal_id)
+        attempt = session.get(PublishAttempt, attempt_id)
+        conflicts = session.scalars(
+            select(AuditEvent).where(AuditEvent.event_type == "youtube_conflicting_receipt")
+        ).all()
+    assert proposal is not None
+    assert proposal.status == committed_status.value
+    assert attempt is not None
+    assert attempt.external_id == "Ugbrowser"
+    assert len(conflicts) == 1
+    assert '"resolution": "conflicting"' in conflicts[0].details_json
+    assert "Ugbrowser" in conflicts[0].details_json
 
 
 @pytest.mark.asyncio

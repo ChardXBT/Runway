@@ -1685,7 +1685,10 @@ class YouTubeBrowserPublisher:
                 receipt.external_url,
             )
         if verified:
-            assignments["scheduled_verified_at"] = now
+            assignments["scheduled_verified_at"] = func.coalesce(
+                Proposal.scheduled_verified_at,
+                now,
+            )
         return assignments
 
     @staticmethod
@@ -2418,8 +2421,12 @@ class YouTubeBrowserPublisher:
     ) -> str:
         """Settle verification evidence and any still-in-flight attempt atomically."""
         now = datetime.now(UTC)
-        with self.database.session() as session:
-            attempt_id = session.scalar(
+        # Find the candidate in a short read transaction, then close it before
+        # settlement. SQLite/WAL cannot upgrade a stale read snapshot into a write
+        # transaction if a competing receipt commits in between; the settlement
+        # transaction below therefore starts with its first conditional UPDATE.
+        with self.database.session() as lookup_session:
+            attempt_id = lookup_session.scalar(
                 select(PublishAttempt.id)
                 .where(
                     PublishAttempt.proposal_id == proposal_id,
@@ -2431,6 +2438,7 @@ class YouTubeBrowserPublisher:
                 .order_by(desc(PublishAttempt.id))
                 .limit(1)
             )
+        with self.database.session() as session:
             if attempt_id is not None:
                 attempt_target = (
                     PublishAttemptStatus.VERIFIED
