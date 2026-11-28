@@ -10,6 +10,7 @@ from runway.capture.service import CaptureService
 from runway.catalog.service import CatalogService
 from runway.config import Settings
 from runway.db.base import Database
+from runway.db.identifiers import DatabaseId
 
 
 class FixtureCaptureRequest(BaseModel):
@@ -99,14 +100,14 @@ def build_catalog_router(database: Database, settings: Settings) -> APIRouter:
         )
 
     @router.patch("/catalog/{post_id}/eligibility")
-    def update_eligibility(post_id: int, payload: EligibilityRequest) -> dict[str, object]:
+    def update_eligibility(post_id: DatabaseId, payload: EligibilityRequest) -> dict[str, object]:
         try:
             return catalog.set_training_eligibility(post_id, payload.is_training_eligible)
         except LookupError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @router.get("/catalog/{post_id}")
-    def catalog_detail(post_id: int) -> dict[str, object]:
+    def catalog_detail(post_id: DatabaseId) -> dict[str, object]:
         try:
             return catalog.detail(post_id)
         except LookupError as exc:

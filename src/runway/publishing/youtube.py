@@ -27,6 +27,7 @@ from sqlalchemy.orm import Session
 
 from runway.config import Settings
 from runway.db.base import Database
+from runway.db.identifiers import validate_database_id
 from runway.db.models import (
     AuditEvent,
     CandidateImage,
@@ -1335,6 +1336,8 @@ class YouTubeBrowserPublisher:
 
     def prepare_assisted_batch(self, proposal_ids: list[int]) -> AssistedPreparation:
         """Validate exact Lineup payloads without creating queue or browser work."""
+        for proposal_id in proposal_ids:
+            validate_database_id(proposal_id, name="proposal_id")
         unique_ids = list(dict.fromkeys(proposal_ids))
         if not unique_ids:
             raise ValueError("select at least one Lineup post to prepare")
@@ -1371,6 +1374,7 @@ class YouTubeBrowserPublisher:
         )
 
     async def prepare_attempt(self, proposal_id: int) -> PublishPreparation:
+        validate_database_id(proposal_id, name="proposal_id")
         self._require_enabled()
         status = await self._validated_adapter_session(source="publish_preparation")
         if not status.valid:
@@ -1462,6 +1466,7 @@ class YouTubeBrowserPublisher:
         confirmation_token: str,
         confirmation_phrase: str,
     ) -> PublishResult:
+        validate_database_id(attempt_id, name="attempt_id")
         self._require_enabled()
         if not self._confirm_lock.acquire(blocking=False):
             raise ValueError("another YouTube scheduling confirmation is already running")
@@ -1491,6 +1496,7 @@ class YouTubeBrowserPublisher:
         trigger: str = "explicit_lineup_action",
     ) -> dict[str, object]:
         """Persist an explicit Lineup scheduling request without waiting for the browser."""
+        validate_database_id(proposal_id, name="proposal_id")
         self._require_enabled()
         preflight = self._publishing_preflight(proposal_id)
         now = datetime.now(UTC)
@@ -1509,6 +1515,8 @@ class YouTubeBrowserPublisher:
 
     def queue_attempts(self, proposal_ids: list[int]) -> list[dict[str, object]]:
         """Validate an ordered Lineup batch before persisting any queue requests."""
+        for proposal_id in proposal_ids:
+            validate_database_id(proposal_id, name="proposal_id")
         unique_ids = list(dict.fromkeys(proposal_ids))
         self._require_enabled()
         preflights = [self._publishing_preflight(proposal_id) for proposal_id in unique_ids]
@@ -1778,6 +1786,7 @@ class YouTubeBrowserPublisher:
 
     async def process_queued_attempt(self, attempt_id: int) -> PublishResult:
         """Schedule one explicitly queued Lineup item; callers serialize the queue."""
+        validate_database_id(attempt_id, name="attempt_id")
         self._require_enabled()
         await asyncio.to_thread(self._confirm_lock.acquire)
         try:
@@ -1824,6 +1833,7 @@ class YouTubeBrowserPublisher:
         new_date: date | None = None,
     ) -> dict[str, object]:
         """Edit local desired state only, swapping occupied daily slots when needed."""
+        validate_database_id(proposal_id, name="proposal_id")
         if not self._confirm_lock.acquire(blocking=False):
             raise ValueError("another YouTube or Lineup operation is already running")
         try:
@@ -2030,6 +2040,7 @@ class YouTubeBrowserPublisher:
 
     async def remove_from_lineup(self, proposal_id: int) -> dict[str, object]:
         """Cancel one unsubmitted local Lineup slot without touching YouTube."""
+        validate_database_id(proposal_id, name="proposal_id")
         if not self._confirm_lock.acquire(blocking=False):
             raise ValueError("another YouTube or Lineup operation is already running")
         try:
@@ -2097,6 +2108,7 @@ class YouTubeBrowserPublisher:
             self._confirm_lock.release()
 
     async def verify_scheduled_post(self, proposal_id: int) -> VerificationResult:
+        validate_database_id(proposal_id, name="proposal_id")
         self._require_enabled()
         post = self._verification_post(proposal_id)
         receipt = await self.adapter.verify(post)
@@ -2149,6 +2161,7 @@ class YouTubeBrowserPublisher:
         )
 
     def attempt_status(self, attempt_id: int) -> dict[str, object]:
+        validate_database_id(attempt_id, name="attempt_id")
         with self.database.session() as session:
             attempt = session.get(PublishAttempt, attempt_id)
             if attempt is None:
@@ -2156,6 +2169,7 @@ class YouTubeBrowserPublisher:
             return self._attempt_dict(attempt)
 
     def latest_attempt(self, proposal_id: int) -> dict[str, object] | None:
+        validate_database_id(proposal_id, name="proposal_id")
         with self.database.session() as session:
             attempt = session.scalar(
                 select(PublishAttempt)
@@ -2265,6 +2279,7 @@ class YouTubeBrowserPublisher:
         its slot is near or past. The proposal-status gate and the channel
         timestamp check that the Scheduled-tab date/time match relies on stay.
         """
+        validate_database_id(proposal_id, name="proposal_id")
         allowed_statuses = {
             ProposalStatus.PUBLISHING.value,
             ProposalStatus.PUBLISH_UNVERIFIED.value,
@@ -2299,6 +2314,7 @@ class YouTubeBrowserPublisher:
         *,
         allowed_statuses: set[str] | None = None,
     ) -> PublishingPreflight:
+        validate_database_id(proposal_id, name="proposal_id")
         statuses = allowed_statuses or {
             ProposalStatus.INTERNALLY_SCHEDULED.value,
             ProposalStatus.PUBLISH_FAILED.value,
@@ -2466,6 +2482,7 @@ class YouTubeBrowserPublisher:
         confirmation_token: str,
         confirmation_phrase: str,
     ) -> PreparedPost:
+        validate_database_id(attempt_id, name="attempt_id")
         now = datetime.now(UTC)
         terminal_error: str | None = None
         post: PreparedPost | None = None
@@ -2529,6 +2546,7 @@ class YouTubeBrowserPublisher:
         return post
 
     def _consume_queued_attempt(self, attempt_id: int) -> PreparedPost:
+        validate_database_id(attempt_id, name="attempt_id")
         terminal_error: str | None = None
         post: PreparedPost | None = None
         with self.database.session() as session:
