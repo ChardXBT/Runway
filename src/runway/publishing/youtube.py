@@ -1415,7 +1415,7 @@ class YouTubeBrowserPublisher:
                 for attempt in unsettled:
                     if attempt_status_of(attempt) is not PublishAttemptStatus.PREPARED:
                         continue
-                    transition_attempt(attempt, PublishAttemptStatus.SUPERSEDED, now=now)
+                    self._supersede_pre_submission_attempt(session, attempt, now=now)
                 attempt = PublishAttempt(
                     proposal_id=proposal_id,
                     publisher=self.publisher_name,
@@ -1529,6 +1529,52 @@ class YouTubeBrowserPublisher:
 
         return self._with_live_attempt_conflict_retry(insert_attempts)
 
+    @staticmethod
+    def _supersede_pre_submission_attempt(
+        session: Session,
+        attempt: PublishAttempt,
+        *,
+        now: datetime,
+    ) -> None:
+        """Supersede only if the live row still matches this worker's read.
+
+        The conditional UPDATE must reach SQLite before this transaction's first
+        flush. Otherwise a worker that read `prepared` before another process
+        claimed submission could overwrite `submitting` with its stale ORM row.
+        """
+        current = attempt_status_of(attempt)
+        if current not in ATTEMPT_PRE_SUBMISSION_STATUSES:
+            raise StalePublishAttempt(
+                f"publish attempt {attempt.id} changed before it could be superseded"
+            )
+        require_attempt_transition(current, PublishAttemptStatus.SUPERSEDED)
+        row_matches = [
+            PublishAttempt.id == attempt.id,
+            PublishAttempt.status == current.value,
+            PublishAttempt.submitted_at.is_(None),
+        ]
+        if current is PublishAttemptStatus.BLOCKED_SESSION:
+            row_matches.append(PublishAttempt.completed_at.is_not(None))
+        else:
+            row_matches.append(PublishAttempt.completed_at.is_(None))
+        with session.no_autoflush:
+            transition_attempt(attempt, PublishAttemptStatus.SUPERSEDED, now=now)
+            result = cast(
+                CursorResult[Any],
+                session.execute(
+                    update(PublishAttempt)
+                    .where(*row_matches)
+                    .values(
+                        status=PublishAttemptStatus.SUPERSEDED.value,
+                        completed_at=now,
+                    )
+                ),
+            )
+        if result.rowcount != 1:
+            raise StalePublishAttempt(
+                f"publish attempt {attempt.id} changed before it could be superseded"
+            )
+
     def _with_live_attempt_conflict_retry(self, operation: Callable[[], T]) -> T:
         """Re-read the winner after losing the database live-slot race.
 
@@ -1617,7 +1663,7 @@ class YouTubeBrowserPublisher:
         ):
             if attempt_status_of(prepared) is not PublishAttemptStatus.PREPARED:
                 continue
-            transition_attempt(prepared, PublishAttemptStatus.SUPERSEDED, now=now)
+            self._supersede_pre_submission_attempt(session, prepared, now=now)
         attempt = PublishAttempt(
             proposal_id=proposal_id,
             publisher=self.publisher_name,
@@ -2239,7 +2285,7 @@ class YouTubeBrowserPublisher:
         for attempt in attempts:
             if attempt_status_of(attempt) not in ATTEMPT_PRE_SUBMISSION_STATUSES:
                 continue
-            transition_attempt(attempt, PublishAttemptStatus.SUPERSEDED, now=now)
+            YouTubeBrowserPublisher._supersede_pre_submission_attempt(session, attempt, now=now)
             attempt.error_summary = "Superseded by a confirmed Lineup change."
             invalidated += 1
         return invalidated
@@ -2468,6 +2514,7 @@ class YouTubeBrowserPublisher:
     ) -> PreparedPost:
         now = datetime.now(UTC)
         terminal_error: str | None = None
+        terminal_status: PublishAttemptStatus | None = None
         post: PreparedPost | None = None
         with self.database.session() as session:
             attempt = session.get(PublishAttempt, attempt_id)
@@ -2481,8 +2528,11 @@ class YouTubeBrowserPublisher:
                 raise ValueError(
                     f"publish attempt is {attempt_status_of(attempt).value}, not prepared"
                 )
+            proposal_id = proposal.id
+            expected_payload_hash = attempt.payload_hash
+            expected_token_hash = attempt.confirmation_token_hash
             if expires_at <= now:
-                transition_attempt(attempt, PublishAttemptStatus.EXPIRED, now=now)
+                terminal_status = PublishAttemptStatus.EXPIRED
                 terminal_error = "publish confirmation expired; prepare a new attempt"
             elif not hmac.compare_digest(
                 attempt.confirmation_token_hash,
@@ -2491,37 +2541,102 @@ class YouTubeBrowserPublisher:
                 raise ValueError("publish confirmation token is invalid")
             else:
                 expected_phrase = self.confirmation_phrase(proposal.id)
-                if not hmac.compare_digest(confirmation_phrase.strip(), expected_phrase):
+                if not hmac.compare_digest(
+                    confirmation_phrase.strip().encode("utf-8"),
+                    expected_phrase.encode("utf-8"),
+                ):
                     raise ValueError(f'type the exact confirmation phrase: "{expected_phrase}"')
-                post, current_payload_hash = self._prepared_post(proposal.id)
-                if not hmac.compare_digest(attempt.payload_hash, current_payload_hash):
-                    transition_attempt(attempt, PublishAttemptStatus.INVALIDATED, now=now)
-                    terminal_error = "proposal changed after preparation; prepare a new attempt"
-                else:
-                    require_transition(proposal.status, ProposalStatus.PUBLISHING)
-                    old_status = proposal.status
-                    proposal.status = ProposalStatus.PUBLISHING.value
-                    transition_attempt(attempt, PublishAttemptStatus.SUBMITTING, now=now)
-                    session.add(
-                        ProposalEvent(
-                            proposal_id=proposal.id,
-                            event_type="youtube_submission_started",
-                            old_value_json=json.dumps({"status": old_status}),
-                            new_value_json=json.dumps(
-                                {
-                                    "status": ProposalStatus.PUBLISHING.value,
-                                    "attempt_id": attempt.id,
-                                }
-                            ),
+
+        if terminal_error is None:
+            post, current_payload_hash = self._prepared_post(proposal_id)
+            if not hmac.compare_digest(expected_payload_hash, current_payload_hash):
+                terminal_status = PublishAttemptStatus.INVALIDATED
+                terminal_error = "proposal changed after preparation; prepare a new attempt"
+
+        prepared_row = (
+            PublishAttempt.id == attempt_id,
+            PublishAttempt.publisher == self.publisher_name,
+            PublishAttempt.status == PublishAttemptStatus.PREPARED.value,
+            PublishAttempt.confirmation_token_hash == expected_token_hash,
+            PublishAttempt.payload_hash == expected_payload_hash,
+            PublishAttempt.submitted_at.is_(None),
+            PublishAttempt.completed_at.is_(None),
+        )
+        with self.database.session() as session:
+            if terminal_status is not None:
+                require_attempt_transition(
+                    PublishAttemptStatus.PREPARED,
+                    terminal_status,
+                )
+                result = cast(
+                    CursorResult[Any],
+                    session.execute(
+                        update(PublishAttempt)
+                        .where(*prepared_row)
+                        .values(
+                            status=terminal_status.value,
+                            completed_at=now,
                         )
+                    ),
+                )
+                if result.rowcount != 1:
+                    raise StalePublishAttempt(
+                        f"publish attempt {attempt_id} was superseded before submission"
                     )
-                    audit(
-                        session,
-                        "youtube_submission_started",
-                        "proposal",
-                        proposal.id,
-                        {"attempt_id": attempt.id},
+            else:
+                # This conditional UPDATE is the cross-process confirmation claim. The
+                # statement is the first write in a fresh transaction, so a concurrent
+                # worker either waits and then matches zero rows or wins itself; both can
+                # never carry the same prepared row into their browser adapters.
+                require_attempt_transition(
+                    PublishAttemptStatus.PREPARED,
+                    PublishAttemptStatus.SUBMITTING,
+                )
+                result = cast(
+                    CursorResult[Any],
+                    session.execute(
+                        update(PublishAttempt)
+                        .where(*prepared_row)
+                        .values(
+                            status=PublishAttemptStatus.SUBMITTING.value,
+                            submitted_at=now,
+                            completed_at=None,
+                        )
+                    ),
+                )
+                if result.rowcount != 1:
+                    raise StalePublishAttempt(
+                        f"publish attempt {attempt_id} was superseded before submission"
                     )
+                attempt = session.get(PublishAttempt, attempt_id)
+                if attempt is None:
+                    raise LookupError(f"publish attempt {attempt_id} not found")
+                proposal = session.get(Proposal, attempt.proposal_id)
+                if proposal is None:
+                    raise LookupError(f"proposal {attempt.proposal_id} not found")
+                require_transition(proposal.status, ProposalStatus.PUBLISHING)
+                old_status = proposal.status
+                proposal.status = ProposalStatus.PUBLISHING.value
+                session.add(
+                    ProposalEvent(
+                        proposal_id=proposal.id,
+                        event_type="youtube_submission_started",
+                        old_value_json=json.dumps({"status": old_status}),
+                        new_value_json=json.dumps(
+                            {
+                                "status": ProposalStatus.PUBLISHING.value,
+                                "attempt_id": attempt.id,
+                            }
+                        ),
+                    )
+                )
+                audit(
+                    session,
+                    "youtube_submission_started",
+                    "proposal",
+                    proposal.id,
+                    {"attempt_id": attempt.id},
+                )
         if terminal_error:
             raise ValueError(terminal_error)
         if post is None:

@@ -16,6 +16,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+import runway.publishing.youtube as youtube_module
 from runway.analysis.service import AnalysisService
 from runway.api.proposal_routes import build_proposal_router
 from runway.capture.service import CaptureService
@@ -24,6 +25,7 @@ from runway.db.base import Database
 from runway.db.models import AuditEvent, CandidateImage, MediaAsset, Proposal, PublishAttempt
 from runway.db.repositories import get_channel
 from runway.discovery.service import DiscoveryService
+from runway.domain.enums import PublishAttemptStatus
 from runway.intelligence.profile import StyleProfileService
 from runway.proposals.service import ProposalService
 from runway.publishing.base import PreparedPost, PublisherSessionStatus
@@ -155,6 +157,78 @@ def _queue_attempt_in_independent_process(
         )
 
 
+def _confirm_attempt_in_independent_process(
+    data_dir: str,
+    attempt_id: int,
+    confirmation_token: str,
+    confirmation_phrase: str,
+    barrier: Any,
+    results: Any,
+) -> None:
+    """Confirm from a fresh publisher/database connection, as a separate process would.
+
+    The prepared-post gate holds both workers after their validation reads and before
+    their competing submission claims, making the cross-process race deterministic.
+    """
+
+    original_prepared_post = YouTubeBrowserPublisher._prepared_post
+
+    def gated_prepared_post(
+        publisher: YouTubeBrowserPublisher,
+        proposal_id_value: int,
+        *,
+        allowed_statuses: set[str] | None = None,
+    ) -> tuple[PreparedPost, str]:
+        result = original_prepared_post(
+            publisher,
+            proposal_id_value,
+            allowed_statuses=allowed_statuses,
+        )
+        barrier.wait(timeout=15)
+        return result
+
+    try:
+        YouTubeBrowserPublisher._prepared_post = gated_prepared_post  # type: ignore[method-assign]
+        process_settings = Settings(
+            data_dir=Path(data_dir),
+            discovery_secondary_topics="",
+            publishing_mode="authorized_browser",
+            publishing_enabled=True,
+            youtube_automation_authorized=True,
+        )
+        process_database = Database(process_settings)
+        adapter = FakeYouTubeAdapter()
+        try:
+            publisher = YouTubeBrowserPublisher(
+                process_database,
+                process_settings,
+                adapter,
+            )
+            result = asyncio.run(
+                publisher.confirm_schedule(
+                    attempt_id,
+                    confirmation_token=confirmation_token,
+                    confirmation_phrase=confirmation_phrase,
+                )
+            )
+            results.put(
+                {
+                    "result_status": result.status,
+                    "schedule_calls": len(adapter.schedule_calls),
+                }
+            )
+        finally:
+            process_database.engine.dispose()
+    except BaseException as exc:  # multiprocessing assertions need the remote failure detail
+        results.put(
+            {
+                "error": type(exc).__name__,
+                "message": str(exc),
+                "traceback": traceback.format_exc(),
+            }
+        )
+
+
 def _authorized_settings(settings: Settings) -> Settings:
     return settings.model_copy(
         update={
@@ -260,6 +334,218 @@ async def test_publisher_requires_feature_gate_and_exact_one_time_confirmation(
             confirmation_phrase=preparation.confirmation_phrase,
         )
     assert len(adapter.schedule_calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_independent_processes_cannot_consume_one_prepared_confirmation(
+    database: Database,
+    settings: Settings,
+) -> None:
+    proposal_id = await _scheduled_proposal(database, settings)
+    enabled_settings = _authorized_settings(settings)
+    publisher = YouTubeBrowserPublisher(database, enabled_settings, FakeYouTubeAdapter())
+    preparation = await publisher.prepare_attempt(proposal_id)
+
+    context = multiprocessing.get_context("spawn")
+    barrier = context.Barrier(2)
+    results = context.Queue()
+    processes = [
+        context.Process(
+            target=_confirm_attempt_in_independent_process,
+            args=(
+                str(settings.resolved_data_dir),
+                preparation.attempt_id,
+                preparation.confirmation_token,
+                preparation.confirmation_phrase,
+                barrier,
+                results,
+            ),
+            daemon=True,
+        )
+        for _ in range(2)
+    ]
+
+    for process in processes:
+        process.start()
+    for process in processes:
+        process.join(30)
+    for process in processes:
+        if process.is_alive():
+            process.terminate()
+            process.join(5)
+
+    outcomes = [results.get(timeout=2) for _ in range(2)]
+    successes = [outcome for outcome in outcomes if "result_status" in outcome]
+    failures = [outcome for outcome in outcomes if "error" in outcome]
+    assert len(successes) == 1, outcomes
+    assert successes[0]["result_status"] == "externally_scheduled"
+    assert len(failures) == 1, outcomes
+    assert failures[0]["error"] == "StalePublishAttempt"
+    assert "superseded before submission" in failures[0]["message"]
+    assert sum(int(outcome.get("schedule_calls", 0)) for outcome in outcomes) == 1
+    with database.session() as session:
+        events = session.scalars(
+            select(AuditEvent).where(
+                AuditEvent.event_type == "youtube_submission_started",
+                AuditEvent.entity_id == proposal_id,
+            )
+        ).all()
+    assert len(events) == 1
+
+
+@pytest.mark.asyncio
+async def test_new_preparation_cannot_overwrite_a_claimed_confirmation(
+    database: Database,
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    proposal_id = await _scheduled_proposal(database, settings)
+    enabled_settings = _authorized_settings(settings)
+    publisher = YouTubeBrowserPublisher(database, enabled_settings, FakeYouTubeAdapter())
+    preparation = await publisher.prepare_attempt(proposal_id)
+
+    prepare_at_supersede = threading.Event()
+    release_prepare = threading.Event()
+    schedule_started = threading.Event()
+    finish_schedule = threading.Event()
+
+    original_transition = youtube_module.transition_attempt
+
+    def gated_transition(
+        attempt: PublishAttempt,
+        new_status: PublishAttemptStatus,
+        *,
+        now: datetime,
+    ) -> PublishAttemptStatus:
+        if new_status is PublishAttemptStatus.SUPERSEDED and attempt.id == preparation.attempt_id:
+            prepare_at_supersede.set()
+            release_prepare.wait(timeout=10)
+        return original_transition(attempt, new_status, now=now)
+
+    class BlockingAdapter(FakeYouTubeAdapter):
+        async def schedule(self, post: PreparedPost) -> BrowserScheduleReceipt:
+            self.schedule_calls.append(post)
+            schedule_started.set()
+            finish_schedule.wait(timeout=10)
+            return self.schedule_receipt
+
+    monkeypatch.setattr(youtube_module, "transition_attempt", gated_transition)
+    prepare_database = Database(settings)
+    confirm_database = Database(settings)
+    confirm_adapter = BlockingAdapter()
+    prepare_publisher = YouTubeBrowserPublisher(
+        prepare_database,
+        enabled_settings,
+        FakeYouTubeAdapter(),
+    )
+    confirm_publisher = YouTubeBrowserPublisher(
+        confirm_database,
+        enabled_settings,
+        confirm_adapter,
+    )
+    outcomes: dict[str, tuple[str, str]] = {}
+
+    def run_prepare() -> None:
+        try:
+            result = asyncio.run(prepare_publisher.prepare_attempt(proposal_id))
+        except Exception as exc:  # race assertions need the remote thread's exception type
+            outcomes["prepare"] = ("error", type(exc).__name__)
+        else:
+            outcomes["prepare"] = ("success", str(result.attempt_id))
+
+    def run_confirm() -> None:
+        try:
+            result = asyncio.run(
+                confirm_publisher.confirm_schedule(
+                    preparation.attempt_id,
+                    confirmation_token=preparation.confirmation_token,
+                    confirmation_phrase=preparation.confirmation_phrase,
+                )
+            )
+        except Exception as exc:
+            outcomes["confirm"] = ("error", type(exc).__name__)
+        else:
+            outcomes["confirm"] = ("success", result.status)
+
+    prepare_thread = threading.Thread(target=run_prepare, daemon=True)
+    confirm_thread = threading.Thread(target=run_confirm, daemon=True)
+    try:
+        prepare_thread.start()
+        assert prepare_at_supersede.wait(timeout=10)
+        confirm_thread.start()
+        assert schedule_started.wait(timeout=10)
+
+        release_prepare.set()
+        prepare_thread.join(timeout=10)
+        assert not prepare_thread.is_alive()
+        assert outcomes["prepare"] == ("error", "StalePublishAttempt")
+        with database.session() as session:
+            claimed = session.get(PublishAttempt, preparation.attempt_id)
+            assert claimed is not None
+            assert claimed.status == "submitting"
+            assert claimed.submitted_at is not None
+            assert claimed.completed_at is None
+            assert len(session.scalars(select(PublishAttempt)).all()) == 1
+    finally:
+        release_prepare.set()
+        finish_schedule.set()
+        prepare_thread.join(timeout=5)
+        confirm_thread.join(timeout=5)
+        prepare_database.engine.dispose()
+        confirm_database.engine.dispose()
+
+    assert not confirm_thread.is_alive()
+    assert outcomes["confirm"] == ("success", "externally_scheduled")
+    assert len(confirm_adapter.schedule_calls) == 1
+    assert publisher.attempt_status(preparation.attempt_id)["status"] == "verified"
+
+
+@pytest.mark.asyncio
+async def test_confirmation_rejects_bad_token_missing_and_stale_attempts(
+    database: Database,
+    settings: Settings,
+) -> None:
+    proposal_id = await _scheduled_proposal(database, settings)
+    adapter = FakeYouTubeAdapter()
+    publisher = YouTubeBrowserPublisher(database, _authorized_settings(settings), adapter)
+    preparation = await publisher.prepare_attempt(proposal_id)
+
+    with pytest.raises(ValueError, match="publish confirmation token is invalid"):
+        await publisher.confirm_schedule(
+            preparation.attempt_id,
+            confirmation_token="not-the-prepared-token",
+            confirmation_phrase=preparation.confirmation_phrase,
+        )
+    assert publisher.attempt_status(preparation.attempt_id)["status"] == "prepared"
+
+    for invalid_phrase in ("", "   ", "confirm é post"):
+        with pytest.raises(ValueError, match="exact confirmation phrase"):
+            await publisher.confirm_schedule(
+                preparation.attempt_id,
+                confirmation_token=preparation.confirmation_token,
+                confirmation_phrase=invalid_phrase,
+            )
+    assert publisher.attempt_status(preparation.attempt_id)["status"] == "prepared"
+
+    with pytest.raises(LookupError, match="publish attempt .* not found"):
+        await publisher.confirm_schedule(
+            preparation.attempt_id + 100_000,
+            confirmation_token=preparation.confirmation_token,
+            confirmation_phrase=preparation.confirmation_phrase,
+        )
+
+    with database.session() as session:
+        attempt = session.get(PublishAttempt, preparation.attempt_id)
+        assert attempt is not None
+        attempt.status = "superseded"
+        attempt.completed_at = datetime.now(UTC)
+    with pytest.raises(ValueError, match="superseded, not prepared"):
+        await publisher.confirm_schedule(
+            preparation.attempt_id,
+            confirmation_token=preparation.confirmation_token,
+            confirmation_phrase=preparation.confirmation_phrase,
+        )
+    assert adapter.schedule_calls == []
 
 
 def test_authorized_browser_mode_requires_both_independent_interlocks(
