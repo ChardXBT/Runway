@@ -1982,48 +1982,48 @@ class YouTubeBrowserPublisher:
                 raise StalePublishAttempt(
                     f"publish attempt {attempt_id} was superseded before submission"
                 )
-        lease = await asyncio.to_thread(
-            self._acquire_browser_publishing_lease,
-            attempt_id,
-        )
+        await asyncio.to_thread(self._confirm_lock.acquire)
+        lease: BrowserPublishingLease | None = None
         try:
-            await asyncio.to_thread(self._confirm_lock.acquire)
+            lease = await asyncio.to_thread(
+                self._acquire_browser_publishing_lease,
+                attempt_id,
+            )
+            with self.database.session() as session:
+                attempt = session.get(PublishAttempt, attempt_id)
+                if attempt is None:
+                    raise LookupError(f"publish attempt {attempt_id} not found")
+                if attempt_status_of(attempt) is not PublishAttemptStatus.QUEUED:
+                    raise StalePublishAttempt(
+                        f"publish attempt {attempt_id} was superseded before submission"
+                    )
             try:
-                with self.database.session() as session:
-                    attempt = session.get(PublishAttempt, attempt_id)
-                    if attempt is None:
-                        raise LookupError(f"publish attempt {attempt_id} not found")
-                    if attempt_status_of(attempt) is not PublishAttemptStatus.QUEUED:
-                        raise StalePublishAttempt(
-                            f"publish attempt {attempt_id} was superseded before submission"
-                        )
-                try:
-                    session_status = await self._validated_adapter_session(source="queue_preflight")
-                except Exception as exc:
-                    # A failed session check (including a Google challenge, which
-                    # Runway never handles itself) happens before the composer is
-                    # touched. Persist it as a session block so the queue stays
-                    # paused until a human resolves it and explicitly resumes.
-                    self._record_preflight_failure(attempt_id, f"{type(exc).__name__}: {exc}")
-                    raise
-                if not session_status.valid:
-                    self._record_preflight_failure(attempt_id, session_status.detail)
-                    raise ValueError(session_status.detail)
-                post = self._consume_queued_attempt(attempt_id)
-                try:
-                    receipt = await self.adapter.schedule(post)
-                except Exception as exc:
-                    self._record_failure(attempt_id, str(exc))
-                    raise
-                if not receipt.submitted:
-                    detail = "publisher adapter returned without a confirmed submission attempt"
-                    self._record_failure(attempt_id, detail)
-                    raise RuntimeError(detail)
-                return self._record_receipt(attempt_id, receipt)
-            finally:
-                self._confirm_lock.release()
+                session_status = await self._validated_adapter_session(source="queue_preflight")
+            except Exception as exc:
+                # A failed session check (including a Google challenge, which
+                # Runway never handles itself) happens before the composer is
+                # touched. Persist it as a session block so the queue stays
+                # paused until a human resolves it and explicitly resumes.
+                self._record_preflight_failure(attempt_id, f"{type(exc).__name__}: {exc}")
+                raise
+            if not session_status.valid:
+                self._record_preflight_failure(attempt_id, session_status.detail)
+                raise ValueError(session_status.detail)
+            post = self._consume_queued_attempt(attempt_id)
+            try:
+                receipt = await self.adapter.schedule(post)
+            except Exception as exc:
+                self._record_failure(attempt_id, str(exc))
+                raise
+            if not receipt.submitted:
+                detail = "publisher adapter returned without a confirmed submission attempt"
+                self._record_failure(attempt_id, detail)
+                raise RuntimeError(detail)
+            return self._record_receipt(attempt_id, receipt)
         finally:
-            lease.release()
+            if lease is not None:
+                lease.release()
+            self._confirm_lock.release()
 
     async def update_lineup(
         self,
