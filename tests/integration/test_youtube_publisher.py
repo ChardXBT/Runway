@@ -2917,6 +2917,78 @@ async def test_receipt_settles_attempt_without_overwriting_newer_committed_propo
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("settlement", ["receipt", "verification"])
+async def test_unverified_settlement_truncates_huge_error_detail(
+    database: Database,
+    settings: Settings,
+    settlement: str,
+) -> None:
+    proposal_id = await _scheduled_proposal(database, settings)
+    publisher = YouTubeBrowserPublisher(
+        database, _authorized_settings(settings), FakeYouTubeAdapter()
+    )
+    queued = publisher.queue_attempt(proposal_id)
+    attempt_id = int(queued["id"])
+    _mark_attempt_stale_submitting(database, attempt_id, proposal_id)
+    receipt = BrowserScheduleReceipt(
+        submitted=True,
+        verified=False,
+        detail="x" * 5000,
+    )
+
+    if settlement == "receipt":
+        publisher._record_receipt(attempt_id, receipt)
+    else:
+        publisher._record_verification_outcome(proposal_id, receipt)
+
+    with database.session() as session:
+        attempt = session.get(PublishAttempt, attempt_id)
+    assert attempt is not None
+    assert attempt.error_summary is not None
+    assert len(attempt.error_summary) == 2000
+
+
+@pytest.mark.asyncio
+async def test_late_receipt_preserves_evidence_when_stored_screenshot_json_is_corrupt(
+    database: Database,
+    settings: Settings,
+) -> None:
+    proposal_id = await _scheduled_proposal(database, settings)
+    publisher = YouTubeBrowserPublisher(
+        database, _authorized_settings(settings), FakeYouTubeAdapter()
+    )
+    queued = publisher.queue_attempt(proposal_id)
+    attempt_id = int(queued["id"])
+    _mark_attempt_stale_submitting(database, attempt_id, proposal_id)
+    with database.session() as session:
+        attempt = session.get(PublishAttempt, attempt_id)
+        assert attempt is not None
+        attempt.status = "submitted_unverified"
+        attempt.completed_at = datetime.now(UTC)
+        attempt.screenshot_paths_json = "not-json"
+        proposal = session.get(Proposal, proposal_id)
+        assert proposal is not None
+        proposal.status = "publish_unverified"
+
+    result = publisher._record_receipt(
+        attempt_id,
+        _outcome_receipt(verified=True, label="browser"),
+    )
+
+    assert result.status == "publish_unverified"
+    with database.session() as session:
+        attempt = session.get(PublishAttempt, attempt_id)
+        late = session.scalars(
+            select(AuditEvent).where(AuditEvent.event_type == "youtube_late_receipt")
+        ).all()
+    assert attempt is not None
+    assert attempt.external_id == "Ugbrowser"
+    assert attempt.screenshot_paths_json == "not-json"
+    assert len(late) == 1
+    assert "browser.png" in late[0].details_json
+
+
+@pytest.mark.asyncio
 async def test_receipt_after_cross_process_recovery_is_recorded_not_lost(
     database: Database,
     settings: Settings,

@@ -2455,7 +2455,7 @@ class YouTubeBrowserPublisher:
                         "external_id": receipt.external_id,
                         "external_url": receipt.external_url,
                         "screenshot_paths_json": json.dumps(receipt.screenshot_paths),
-                        "error_summary": None if receipt.verified else receipt.detail,
+                        "error_summary": None if receipt.verified else receipt.detail[:2000],
                     },
                 )
                 if not claimed:
@@ -3121,7 +3121,7 @@ class YouTubeBrowserPublisher:
                     "external_id": receipt.external_id,
                     "external_url": receipt.external_url,
                     "screenshot_paths_json": json.dumps(receipt.screenshot_paths),
-                    "error_summary": None if receipt.verified else receipt.detail,
+                    "error_summary": None if receipt.verified else receipt.detail[:2000],
                 },
             )
             if not claimed:
@@ -3214,7 +3214,13 @@ class YouTubeBrowserPublisher:
                 attempt.external_id = receipt.external_id
             if attempt.external_url is None:
                 attempt.external_url = receipt.external_url
-            if receipt.screenshot_paths and not json.loads(attempt.screenshot_paths_json or "[]"):
+            try:
+                has_screenshot_paths = bool(json.loads(attempt.screenshot_paths_json or "[]"))
+            except (TypeError, json.JSONDecodeError):
+                # Corrupt stored evidence is treated as potentially present rather
+                # than overwritten; the new receipt remains in the audit details.
+                has_screenshot_paths = True
+            if receipt.screenshot_paths and not has_screenshot_paths:
                 attempt.screenshot_paths_json = json.dumps(receipt.screenshot_paths)
         note = f"Late {outcome} after the attempt was {current.value}: {detail}"
         attempt.error_summary = (
