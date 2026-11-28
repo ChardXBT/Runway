@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import threading
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -352,6 +353,51 @@ def test_sync_admission_converts_unique_index_race_without_masking_other_errors(
     monkeypatch.setattr(service, "_has_recent_running_run", lambda _account_id: False)
     with pytest.raises(SyncRunInProgress):
         service.run(account.id, trigger="manual")
+
+
+def test_sync_admission_unique_index_allows_exactly_one_concurrent_worker(
+    sync_env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings, database, registry, service = sync_env
+    account = _account(database, "youtube")
+    first = SyncService(database, settings, registry)
+    second = SyncService(database, settings, registry)
+    monkeypatch.setattr(first, "_has_recent_running_run", lambda _account_id: False)
+    monkeypatch.setattr(second, "_has_recent_running_run", lambda _account_id: False)
+    barrier = threading.Barrier(2)
+    outcomes: list[str] = []
+    errors: list[BaseException] = []
+
+    def begin(worker: SyncService) -> None:
+        try:
+            barrier.wait(timeout=5)
+            lock, _run_id, _owner_token = worker._begin_run(account.id, "manual")
+            lock.release()
+            outcomes.append("started")
+        except SyncRunInProgress:
+            outcomes.append("conflict")
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [
+        threading.Thread(target=begin, args=(first,)),
+        threading.Thread(target=begin, args=(second,)),
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+
+    assert all(not thread.is_alive() for thread in threads)
+    assert errors == []
+    assert sorted(outcomes) == ["conflict", "started"]
+    with database.session() as session:
+        running = session.scalar(
+            select(func.count())
+            .select_from(SyncRun)
+            .where(SyncRun.account_id == account.id, SyncRun.status == "running")
+        )
+        assert running == 1
 
 
 def test_sync_terminal_write_after_stale_recovery_cannot_overwrite_evidence(sync_env) -> None:
