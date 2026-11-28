@@ -3,7 +3,13 @@
 **Status: OWNER HOLD.** This is a release-readiness package, not a release approval. Do not
 publish a GitHub release, deploy the expansion, connect OAuth, enable publishing, merge the
 integrated branch, or run the production-copy commands against anything except the owner-confirmed
-production database location. The single owner action is in the final section.
+production database location.
+
+**2026-11-28 currency note:** this document is a PR #16 / `0020_youtube_publishing` checkpoint, not
+the final expansion release candidate. PR #28 (`release/production-rehearsal`) contains the full
+migration chain through `0022_account_tokens` and reports a production-copy rehearsal completed on
+2026-11-27. Treat the 0020-specific evidence below as supporting historical evidence only; deployment
+must use the current full-chain candidate and a fresh exact-head/base review.
 
 Prepared from draft PR #16 head `17fedaf4701b9f9adeca1bd73952bac5bc1e319d` on base
 `4f257217146a3d5635ebeb608d024eb91d2df0a9`, using issues #11, #14 and #18. The existing
@@ -72,19 +78,31 @@ writes a row-count/schema/row-content report without copying row values into the
 rollback copy it compares semantic schema structure (columns, foreign keys and indexes, ignoring
 constraint creation order) and canonical row contents, not just row counts.
 
-Independent generated rerun on Linux Python 3.13 with the committed script: exit 0,
+The 2026-11-28 independent review fixed the CI reproduction: the tests now pass an explicit
+`--candidate-python` instead of requiring a `.venv` that CI does not create, and the interpreter path
+is not resolved through the venv symlink. The migration child process strips inherited `RUNWAY_*`
+settings, forces `RUNWAY_PLATFORM_PROVIDER=mock` and `RUNWAY_PUBLISHING_ENABLED=false`, prepends the
+candidate's `src` to `PYTHONPATH`, and runs with the scratch copy as cwd so a candidate checkout's
+`.env` is not read. A scratch path that is an existing file now exits 2 cleanly instead of raising.
+Row-content hashes and foreign-key violations are streamed rather than materializing production-sized
+tables in memory.
+
+Independent generated rerun on Linux Python 3.12.16 with the committed script: exit 0,
 `REHEARSAL PASSED`; source/copy-B `0012_creator_platforms`, copy-A `0020_youtube_publishing`;
 source and copy-B 66 tables / 10 rows, copy-A 91 tables / 11 rows; no original-count, schema,
 row-content, missing-table or extra-table differences; integrity `ok`; exactly the 4 intentional
 orphan foreign-key rows. The generated fixture contains duplicate semantic rows, orphan rows and
-America/Toronto DST-fold/DST-gap strings. Focused script coverage: 2 passed, including the
-non-empty-scratch fail-closed case.
+America/Toronto DST-fold/DST-gap strings. Focused script coverage: 3 passed, including the
+non-empty-scratch and file-scratch fail-closed cases and the poisoned inherited-environment/candidate
+`.env` isolation case.
 
 ## Isolated publish-off health check
 
 The health check used FastAPI's in-process `TestClient` against the upgraded generated copy with
-`RUNWAY_PLATFORM_PROVIDER=mock` and the scratch data directory. It did not bind a public port,
-touch OAuth, connect a platform, start the sync scheduler, or submit a publish job.
+`RUNWAY_PLATFORM_PROVIDER=mock` and the scratch data directory, using the loopback base URL
+`http://127.0.0.1:8000` because the request guard correctly rejects TestClient's default
+`testserver` host. It did not bind a public port, touch OAuth, connect a platform, start the sync
+scheduler, or submit a publish job.
 
 Exact health fields:
 
@@ -113,19 +131,21 @@ an isolated end-to-end-equivalent health check, not a live deployment smoke.
 | PR #16 Ruff / mypy | reported | Ruff and format passed on changed files; mypy passed on 253 source files |
 | PR #16 synthetic migration | reported | upgrade to `0020_youtube_publishing`, downgrade to `0012_creator_platforms`, integrity and foreign-key checks clean on fixture data |
 | Independent generated edge rehearsal | generated | passed as above |
-| This branch backend suite (docs-only change) | generated | `.venv/bin/python -m pytest -q -n 6 --dist loadfile`: 2067 passed, 32 skipped in 193.10s; Windows/PowerShell-only cases skipped on Linux |
+| This branch backend suite | generated | `/home/ubuntu/runway-venv/bin/python -m pytest -q -n 6 --dist loadfile`: 2069 passed, 31 skipped in 258.12s; Windows/PowerShell-only cases skipped on Linux |
 | Publish-off health | generated | passed as above |
-| Production-copy migration | owner-verified | **not done**: production database location is still owner-confirmed only |
+| Production-copy migration | reported in PR #28 | PR #28 reports a real-copy rehearsal passed through `0022_account_tokens` on 2026-11-27; not independently repeated here and not evidence for this 0020-only branch |
 | OAuth live acceptance | owner-verified | **not done**: owner-only account/console work |
 
 ## Exact production-copy commands for Eric
 
-Run these on the machine that can see the real production data directory. Replace only the three
-paths in angle brackets. Do not commit, upload, attach, or paste any copy, report containing real
-rows, `.env`, token, browser profile, media, or database. The scratch folder must be outside every
-repository.
+These commands are retained as the exact PR #16/0020 rehearsal procedure. They are not the final
+expansion deployment rehearsal: the final candidate must contain the chain through
+`0022_account_tokens` (PR #28 or its successor). If they are ever used again, run them on the machine
+that can see the real production data directory. Replace only the three paths in angle brackets. Do
+not commit, upload, attach, or paste any copy, report containing real rows, `.env`, token, browser
+profile, media, or database. The scratch folder must be outside every repository.
 
-PowerShell, from a PR #16/release-candidate checkout that already has `.venv` installed:
+PowerShell, from a release-candidate checkout that already has `.venv` installed:
 
 ```powershell
 $Candidate = "<absolute path to release-candidate checkout>"
@@ -140,7 +160,9 @@ $Scratch = "<absolute path outside every repo>\runway-migration-rehearsal"
 
 Expected pass conditions are exactly the script's pass conditions:
 
-1. copy A upgrades through the public CLI to `0020_youtube_publishing` with exit 0;
+1. copy A upgrades through the public CLI to the candidate Alembic head with exit 0
+   (`0020_youtube_publishing` for the PR #16 checkpoint; `0022_account_tokens` for the full expansion
+   candidate);
 2. every table present in the production source has an unchanged row count after upgrade;
 3. copy B upgrades then downgrades to `0012_creator_platforms` with exit 0;
 4. copy B has no changed row counts, no missing tables and no extra tables versus the source;
@@ -168,7 +190,7 @@ They are included here so the release draft is complete, not as permission to ex
 & .\.venv\Scripts\runway.exe db upgrade
 
 # 4. Start the NEW API and worker; verify /health reports:
-#    migration_head = 0020_youtube_publishing
+#    migration_head = the final candidate head (0022_account_tokens for full expansion)
 #    sync_scheduler = worker
 #    publishing_enabled = false
 #    platform_provider = live only when Eric intentionally configures it
@@ -208,15 +230,19 @@ unless Eric separately authorizes a specific live publish test.
 
 From #11/#13/#14/#18, the release record still needs:
 
-1. the owner-confirmed production host and exact production `RUNWAY_DATA_DIR` / database path;
-2. the passing production-copy `report.json` summary (counts and hashes only; not private rows);
-3. owner-verified OAuth rows Y-1..Y-5, I-1..I-4, T-1 and T-2;
-4. final exact-head/base SHA deployment approval after the owner reviews the integrated branch;
-5. confirmation that no release artifact includes production data, secrets, browser profiles or media.
+1. final selection and review of the full-chain `0022_account_tokens` candidate (PR #28 or its
+   successor), with exact-head/base evidence;
+2. owner-verified OAuth rows Y-1..Y-5, I-1..I-4, T-1 and T-2;
+3. final exact-head/base SHA deployment approval after the owner reviews that candidate;
+4. confirmation that no release artifact includes production data, secrets, browser profiles or media.
+
+PR #28's production-copy rehearsal summary is useful reported evidence for the full candidate, but it
+does not make this 0020-only checkpoint deployable.
 
 ## Owner handoff
 
-Eric, please provide or confirm the exact live `RUNWAY_DATA_DIR` / `runway.db` path, then either run
-the production-copy command above yourself or hand off that location for a read-only online-backup
-rehearsal. Until that passes and OAuth acceptance is complete, this release draft remains on
-**OWNER HOLD** and must not be merged, published or deployed.
+Eric, no production-path handoff is still needed for this PR #16 checkpoint: PR #28 reports that the
+real-copy migration rehearsal has already passed on the full-chain candidate. The remaining owner
+actions are to choose/review the final full-chain candidate, complete OAuth acceptance Y-1..Y-5,
+I-1..I-4 and T-1/T-2, and explicitly approve any deployment. Until those are complete, this release
+draft remains on **OWNER HOLD** and must not be merged, published or deployed.
