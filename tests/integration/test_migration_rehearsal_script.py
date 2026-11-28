@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -15,6 +17,19 @@ from runway.db.bootstrap import alembic_config, migration_head
 NOW = "2026-10-01 00:00:00.000000"
 DST_FOLD = "2026-11-01 02:30:00.000000"
 DST_GAP = "2026-03-08 02:30:00.000000"
+
+
+def _candidate_copy(repo: Path, destination: Path) -> Path:
+    """A small real candidate checkout, with a poisoned .env that must stay unread."""
+    ignore = shutil.ignore_patterns("__pycache__", "*.pyc")
+    shutil.copytree(repo / "src" / "runway", destination / "src" / "runway", ignore=ignore)
+    shutil.copytree(repo / "alembic", destination / "alembic", ignore=ignore)
+    shutil.copy2(repo / "alembic.ini", destination / "alembic.ini")
+    (destination / ".env").write_text(
+        "RUNWAY_CHANNEL_NAME=Wrong Channel\nRUNWAY_CHANNEL_HANDLE=wrong\n",
+        encoding="utf-8",
+    )
+    return destination
 
 
 def _generated_source(data_dir: Path) -> Path:
@@ -75,8 +90,12 @@ def _generated_source(data_dir: Path) -> Path:
 
 def test_migration_rehearsal_script_passes_on_generated_edge_data(tmp_path: Path) -> None:
     repo = Path(__file__).resolve().parents[2]
+    candidate = _candidate_copy(repo, tmp_path / "candidate")
     source = _generated_source(tmp_path / "source-data")
     scratch = tmp_path / "scratch"
+    inherited_env = os.environ.copy()
+    inherited_env["RUNWAY_CHANNEL_NAME"] = "Wrong Channel"
+    inherited_env["RUNWAY_CHANNEL_HANDLE"] = "wrong"
     result = subprocess.run(
         [
             sys.executable,
@@ -84,10 +103,13 @@ def test_migration_rehearsal_script_passes_on_generated_edge_data(tmp_path: Path
             "--source",
             str(source),
             "--candidate",
-            str(repo),
+            str(candidate),
+            "--candidate-python",
+            sys.executable,
             "--scratch",
             str(scratch),
         ],
+        env=inherited_env,
         capture_output=True,
         text=True,
         timeout=180,
@@ -139,3 +161,29 @@ def test_migration_rehearsal_script_refuses_a_nonempty_scratch_directory(tmp_pat
     assert result.returncode == 2
     assert "scratch directory is not empty" in result.stderr
     assert (scratch / "keep.db").read_bytes() == b"do not delete"
+
+
+def test_migration_rehearsal_script_refuses_a_file_scratch_path(tmp_path: Path) -> None:
+    repo = Path(__file__).resolve().parents[2]
+    source = tmp_path / "source.db"
+    source.write_bytes(b"not a database; validation must stop before opening it")
+    scratch = tmp_path / "scratch-file"
+    scratch.write_bytes(b"do not delete")
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(repo / "scripts" / "rehearse_migrations.py"),
+            "--source",
+            str(source),
+            "--candidate",
+            str(repo),
+            "--scratch",
+            str(scratch),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 2
+    assert "scratch path is not an empty directory" in result.stderr
+    assert scratch.read_bytes() == b"do not delete"

@@ -139,23 +139,35 @@ def count_differences(
     return differences
 
 
-def candidate_python(candidate: Path) -> Path:
-    executable = candidate / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+def candidate_python(candidate: Path, explicit: Path | None = None) -> Path:
+    executable = (
+        Path(os.path.abspath(explicit))
+        if explicit is not None
+        else candidate / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    )
     if not executable.is_file():
-        raise ValueError(f"candidate virtualenv Python not found: {executable}")
+        raise ValueError(f"candidate Python not found: {executable}")
     return executable
 
 
 def run_migration(candidate: Path, python: Path, data_dir: Path, *args: str) -> dict[str, Any]:
-    env = os.environ.copy()
+    env = {key: value for key, value in os.environ.items() if not key.upper().startswith("RUNWAY_")}
     env["RUNWAY_DATA_DIR"] = str(data_dir)
     env["RUNWAY_INSTANCE_DIR"] = str(data_dir / "instance")
+    env["RUNWAY_PLATFORM_PROVIDER"] = "mock"
+    env["RUNWAY_PUBLISHING_ENABLED"] = "false"
+    env["PYTHONIOENCODING"] = "utf-8"
+    pythonpath = str(candidate / "src")
+    if env.get("PYTHONPATH"):
+        pythonpath += os.pathsep + env["PYTHONPATH"]
+    env["PYTHONPATH"] = pythonpath
     completed = subprocess.run(
         [str(python), "-m", "runway.cli.db_commands", *args],
-        cwd=candidate,
+        cwd=data_dir.parent,
         env=env,
         capture_output=True,
-        text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=600,
     )
     return {
@@ -184,6 +196,11 @@ def parse_args() -> argparse.Namespace:
         "--candidate", required=True, type=Path, help="new release-candidate checkout"
     )
     parser.add_argument(
+        "--candidate-python",
+        type=Path,
+        help="Python with the candidate dependencies (default: the candidate's .venv)",
+    )
+    parser.add_argument(
         "--scratch", required=True, type=Path, help="empty directory outside every repository"
     )
     parser.add_argument("--expected-head", help="default: the candidate Alembic head")
@@ -202,11 +219,14 @@ def main() -> int:
     if not candidate.is_dir():
         print(f"candidate checkout does not exist: {candidate}", file=sys.stderr)
         return 2
-    if scratch.exists() and any(scratch.iterdir()):
+    if scratch.exists() and scratch.is_dir() and any(scratch.iterdir()):
         print(f"scratch directory is not empty: {scratch}", file=sys.stderr)
         return 2
+    if scratch.exists() and not scratch.is_dir():
+        print(f"scratch path is not an empty directory: {scratch}", file=sys.stderr)
+        return 2
     try:
-        python = candidate_python(candidate)
+        python = candidate_python(candidate, args.candidate_python)
     except ValueError as exc:
         print(str(exc), file=sys.stderr)
         return 2
