@@ -409,6 +409,15 @@ async def test_confirmation_rejects_bad_token_missing_and_stale_attempts(
         )
     assert publisher.attempt_status(preparation.attempt_id)["status"] == "prepared"
 
+    for invalid_phrase in ("", "   ", "confirm é post"):
+        with pytest.raises(ValueError, match="exact confirmation phrase"):
+            await publisher.confirm_schedule(
+                preparation.attempt_id,
+                confirmation_token=preparation.confirmation_token,
+                confirmation_phrase=invalid_phrase,
+            )
+    assert publisher.attempt_status(preparation.attempt_id)["status"] == "prepared"
+
     with pytest.raises(LookupError, match="publish attempt .* not found"):
         await publisher.confirm_schedule(
             preparation.attempt_id + 100_000,

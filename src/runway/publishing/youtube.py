@@ -2495,7 +2495,10 @@ class YouTubeBrowserPublisher:
                 raise ValueError("publish confirmation token is invalid")
             else:
                 expected_phrase = self.confirmation_phrase(proposal.id)
-                if not hmac.compare_digest(confirmation_phrase.strip(), expected_phrase):
+                if not hmac.compare_digest(
+                    confirmation_phrase.strip().encode("utf-8"),
+                    expected_phrase.encode("utf-8"),
+                ):
                     raise ValueError(f'type the exact confirmation phrase: "{expected_phrase}"')
 
         if terminal_error is None:
