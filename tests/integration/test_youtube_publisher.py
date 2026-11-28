@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import multiprocessing
 import threading
 import traceback
@@ -2961,5 +2962,238 @@ async def test_verify_still_rejects_a_timestamp_outside_the_channel_timezone(
         assert proposal is not None
         proposal.status = "internally_scheduled"
     with pytest.raises(ValueError, match="only a submitted YouTube action can be verified"):
+        await publisher.verify_scheduled_post(proposal_id)
+    assert adapter.verify_calls == []
+
+
+class _ControlledFailureScheduleAdapter(FakeYouTubeAdapter):
+    """Hold a public queue submission open until the test releases it."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.schedule_started = asyncio.Event()
+        self.fail_schedule = asyncio.Event()
+
+    async def schedule(self, post: PreparedPost) -> BrowserScheduleReceipt:
+        self.schedule_calls.append(post)
+        self.schedule_started.set()
+        await self.fail_schedule.wait()
+        raise RuntimeError("original submission failed while verification was in flight")
+
+
+class _PausedVerifyAdapter(FakeYouTubeAdapter):
+    """Hold manual verification open while the replacement is submitted."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.verify_started = asyncio.Event()
+        self.release_verification = asyncio.Event()
+
+    async def verify(self, post: PreparedPost) -> BrowserScheduleReceipt:
+        self.verify_calls.append(post)
+        self.verify_started.set()
+        await self.release_verification.wait()
+        return self.verify_receipt
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("manual_verified", [True, False])
+@pytest.mark.parametrize("mutate_payload", [True, False])
+async def test_manual_verification_evidence_cannot_settle_a_replacement_attempt(
+    database: Database,
+    settings: Settings,
+    manual_verified: bool,
+    mutate_payload: bool,
+) -> None:
+    proposal_id = await _scheduled_proposal(database, settings)
+    authorized = _authorized_settings(settings)
+    original_adapter = _ControlledFailureScheduleAdapter()
+    publisher = YouTubeBrowserPublisher(database, authorized, original_adapter)
+    queued = publisher.queue_attempt(proposal_id)
+    original_attempt_id = int(queued["id"])
+    original_submission = asyncio.create_task(publisher.process_queued_attempt(original_attempt_id))
+    await asyncio.wait_for(original_adapter.schedule_started.wait(), timeout=5)
+    with database.session() as session:
+        original = session.get(PublishAttempt, original_attempt_id)
+        assert original is not None
+        original_payload_hash = original.payload_hash
+        proposal = session.get(Proposal, proposal_id)
+        assert proposal is not None
+        assert proposal.status == "publishing"
+
+    adapter = _PausedVerifyAdapter()
+    external_id = "Ugmanual-verified" if manual_verified else None
+    adapter.verify_receipt = BrowserScheduleReceipt(
+        submitted=True,
+        verified=manual_verified,
+        external_id=external_id,
+        external_url=f"https://www.youtube.com/post/{external_id}" if external_id else None,
+        screenshot_paths=["manual-evidence.png"],
+        detail="Manual verification evidence for the original payload.",
+    )
+    verification_publisher = YouTubeBrowserPublisher(database, authorized, adapter)
+    verification_task = asyncio.create_task(
+        verification_publisher.verify_scheduled_post(proposal_id)
+    )
+    await asyncio.wait_for(adapter.verify_started.wait(), timeout=5)
+
+    original_adapter.fail_schedule.set()
+    with pytest.raises(RuntimeError, match="original submission failed"):
+        await original_submission
+    if mutate_payload:
+        await publisher.update_lineup(
+            proposal_id,
+            final_caption=f"{adapter.verify_calls[0].caption} replacement",
+        )
+    replacement_adapter = FakeYouTubeAdapter()
+    replacement_adapter.schedule_receipt = BrowserScheduleReceipt(
+        submitted=True,
+        verified=False,
+        detail="Replacement submission may have succeeded; verification was inconclusive.",
+    )
+    replacement_publisher = YouTubeBrowserPublisher(
+        database,
+        authorized,
+        replacement_adapter,
+    )
+    replacement_queued = replacement_publisher.queue_attempt(proposal_id)
+    replacement_attempt_id = int(replacement_queued["id"])
+    replacement_result = await replacement_publisher.process_queued_attempt(replacement_attempt_id)
+    assert replacement_result.status == "publish_unverified"
+
+    adapter.release_verification.set()
+    verification = await verification_task
+
+    assert replacement_attempt_id is not None
+    assert verification.verified is manual_verified
+    assert verification.status == "publish_unverified"
+    assert "stale" in verification.detail
+    assert publisher.attempt_status(original_attempt_id)["status"] == "failed_before_submission"
+    replacement_status = verification_publisher.attempt_status(replacement_attempt_id)
+    assert replacement_status["status"] == "submitted_unverified"
+    assert replacement_status["external_id"] is None
+    with database.session() as session:
+        proposal = session.get(Proposal, proposal_id)
+        assert proposal is not None
+        assert proposal.status == "publish_unverified"
+        assert proposal.external_post_id is None
+        assert proposal.external_post_url is None
+        original = session.get(PublishAttempt, original_attempt_id)
+        assert original is not None
+        if manual_verified:
+            assert original.external_id == external_id
+            assert original.external_url == f"https://www.youtube.com/post/{external_id}"
+        assert "Late verified receipt" in (original.error_summary or "") or (
+            "Late unverified receipt" in (original.error_summary or "")
+        )
+        replacement = session.get(PublishAttempt, replacement_attempt_id)
+        assert replacement is not None
+        assert replacement.submitted_at is not None
+        assert replacement.error_summary is not None
+        assert "Manual verification evidence" not in replacement.error_summary
+        evidence_events = session.scalars(
+            select(AuditEvent).where(AuditEvent.event_type == "youtube_late_verification")
+        ).all()
+        assert len(evidence_events) == 1
+        details = json.loads(evidence_events[0].details_json)
+        assert details["expected_attempt_id"] == original_attempt_id
+        assert details["current_attempt_id"] == replacement_attempt_id
+        assert details["expected_payload_hash"] == original_payload_hash
+        assert details["current_payload_hash"] == replacement.payload_hash
+        if mutate_payload:
+            assert details["current_payload_hash"] != details["expected_payload_hash"]
+        else:
+            assert details["current_payload_hash"] == details["expected_payload_hash"]
+        assert details["verified"] is manual_verified
+        assert details["screenshots"] == ["manual-evidence.png"]
+
+    adapter.verify_receipt = BrowserScheduleReceipt(
+        submitted=True,
+        verified=True,
+        external_id="Ugreplacement-current",
+        external_url="https://www.youtube.com/post/Ugreplacement-current",
+        screenshot_paths=["replacement-verification.png"],
+        detail="Manual verification evidence for the replacement payload.",
+    )
+    current_verification = await verification_publisher.verify_scheduled_post(proposal_id)
+    assert current_verification.verified is True
+    assert current_verification.status == "externally_scheduled"
+    with database.session() as session:
+        proposal = session.get(Proposal, proposal_id)
+        assert proposal is not None
+        assert proposal.status == "externally_scheduled"
+        assert proposal.external_post_id == "Ugreplacement-current"
+
+
+@pytest.mark.asyncio
+async def test_manual_verification_payload_mismatch_is_late_even_without_replacement(
+    database: Database,
+    settings: Settings,
+) -> None:
+    proposal_id = await _scheduled_proposal(database, settings)
+    authorized = _authorized_settings(settings)
+    adapter = FakeYouTubeAdapter()
+    adapter.schedule_receipt = BrowserScheduleReceipt(
+        submitted=True,
+        verified=False,
+        detail="Original submission may have succeeded; verification was inconclusive.",
+    )
+    publisher = YouTubeBrowserPublisher(database, authorized, adapter)
+    queued = publisher.queue_attempt(proposal_id)
+    result = await publisher.process_queued_attempt(int(queued["id"]))
+    assert result.status == "publish_unverified"
+    with database.session() as session:
+        proposal = session.get(Proposal, proposal_id)
+        assert proposal is not None
+        proposal.final_caption = f"{proposal.final_caption} edited outside Lineup"
+        attempt = session.get(PublishAttempt, int(queued["id"]))
+        assert attempt is not None
+        attempt_payload_hash = attempt.payload_hash
+
+    adapter.verify_receipt = BrowserScheduleReceipt(
+        submitted=True,
+        verified=True,
+        external_id="Ugpayload-drift",
+        external_url="https://www.youtube.com/post/Ugpayload-drift",
+        screenshot_paths=["payload-drift.png"],
+        detail="Manual verification evidence for a drifted payload.",
+    )
+    verification = await publisher.verify_scheduled_post(proposal_id)
+
+    assert verification.verified is True
+    assert verification.status == "publish_unverified"
+    assert "stale" in verification.detail
+    with database.session() as session:
+        proposal = session.get(Proposal, proposal_id)
+        assert proposal is not None
+        assert proposal.status == "publish_unverified"
+        assert proposal.external_post_id is None
+        evidence_events = session.scalars(
+            select(AuditEvent).where(AuditEvent.event_type == "youtube_late_verification")
+        ).all()
+        assert len(evidence_events) == 1
+        details = json.loads(evidence_events[0].details_json)
+        assert details["stale_reason"] == "checked_payload_mismatch"
+        assert details["expected_attempt_id"] == int(queued["id"])
+        assert details["current_attempt_id"] == int(queued["id"])
+        assert details["expected_payload_hash"] == attempt_payload_hash
+        assert details["current_payload_hash"] == attempt_payload_hash
+        assert details["checked_payload_hash"] != attempt_payload_hash
+
+
+@pytest.mark.asyncio
+async def test_manual_verification_requires_submitted_attempt_lineage(
+    database: Database,
+    settings: Settings,
+) -> None:
+    proposal_id = await _scheduled_proposal(database, settings)
+    adapter = FakeYouTubeAdapter()
+    publisher = YouTubeBrowserPublisher(database, _authorized_settings(settings), adapter)
+    with database.session() as session:
+        proposal = session.get(Proposal, proposal_id)
+        assert proposal is not None
+        proposal.status = "publishing"
+
+    with pytest.raises(ValueError, match="no publish attempt lineage"):
         await publisher.verify_scheduled_post(proposal_id)
     assert adapter.verify_calls == []
