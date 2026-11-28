@@ -135,6 +135,12 @@ def test_migration_rehearsal_script_passes_on_generated_edge_data(tmp_path: Path
     assert report["copy_a"]["foreign_key_violation_count"] == 4
     assert report["copy_b"]["foreign_key_violation_count"] == 4
     assert report["copy_b"]["integrity_check"] == "ok"
+    copy_a_db = reports[0].parent / "copy-a" / "data" / "runway.db"
+    with sqlite3.connect(copy_a_db) as connection:
+        workspace_name = connection.execute("SELECT name FROM workspaces WHERE id = 1").fetchone()[
+            0
+        ]
+    assert workspace_name == "Qlob"
 
 
 def test_migration_rehearsal_script_refuses_a_nonempty_scratch_directory(tmp_path: Path) -> None:

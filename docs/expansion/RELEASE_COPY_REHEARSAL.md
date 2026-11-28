@@ -94,7 +94,7 @@ row-content, missing-table or extra-table differences; integrity `ok`; exactly t
 orphan foreign-key rows. The generated fixture contains duplicate semantic rows, orphan rows and
 America/Toronto DST-fold/DST-gap strings. Focused script coverage: 3 passed, including the
 non-empty-scratch and file-scratch fail-closed cases and the poisoned inherited-environment/candidate
-`.env` isolation case.
+`.env` isolation case (including proof that migrated workspace 1 keeps the correct `Qlob` name).
 
 ## Isolated publish-off health check
 
