@@ -41,7 +41,9 @@ from runway.db.repositories import audit, get_channel, publish_attempt_may_be_un
 from runway.domain.enums import ProposalStatus, PublishAttemptStatus
 from runway.domain.state_machine import (
     ATTEMPT_ACTIVE_STATUSES,
+    ATTEMPT_COMPLETED_STATUSES,
     ATTEMPT_PRE_SUBMISSION_STATUSES,
+    ATTEMPT_REACHED_SUBMISSION_STATUSES,
     attempt_blocks_new_work,
     attempt_status_of,
     require_attempt_transition,
@@ -1608,6 +1610,61 @@ class YouTubeBrowserPublisher:
             "publish_attempts.proposal_id" in message and "publish_attempts.publisher" in message
         )
 
+    def _conditional_attempt_transition(
+        self,
+        session: Session,
+        attempt_id: int,
+        expected: PublishAttemptStatus,
+        new: PublishAttemptStatus,
+        *,
+        now: datetime,
+        values: dict[str, Any] | None = None,
+    ) -> bool:
+        """Atomically move one well-formed attempt row, or lose without writing.
+
+        The expected-state predicates are part of the UPDATE itself, so a worker
+        that validated an older read cannot overwrite a newer committed state in
+        another Runway process. Corrupt rows do not match the derived timestamp
+        predicates and remain fail-closed UNKNOWN rows.
+        """
+        require_attempt_transition(expected, new)
+        where = [
+            PublishAttempt.id == attempt_id,
+            PublishAttempt.publisher == self.publisher_name,
+            PublishAttempt.status == expected.value,
+        ]
+        if expected in ATTEMPT_REACHED_SUBMISSION_STATUSES:
+            where.append(PublishAttempt.submitted_at.is_not(None))
+        else:
+            where.append(PublishAttempt.submitted_at.is_(None))
+        if expected in ATTEMPT_COMPLETED_STATUSES:
+            where.append(PublishAttempt.completed_at.is_not(None))
+        else:
+            where.append(PublishAttempt.completed_at.is_(None))
+
+        assignments: dict[str, Any] = {
+            "status": new.value,
+            "completed_at": now if new in ATTEMPT_COMPLETED_STATUSES else None,
+        }
+        if new is PublishAttemptStatus.SUBMITTING:
+            assignments["submitted_at"] = now
+        if values:
+            assignments.update(values)
+        result = cast(
+            CursorResult[Any],
+            session.execute(
+                update(PublishAttempt)
+                .where(*where)
+                .values(**assignments)
+                .execution_options(synchronize_session=False)
+            ),
+        )
+        return result.rowcount == 1
+
+    @staticmethod
+    def _refresh_attempt(session: Session, attempt: PublishAttempt) -> None:
+        session.refresh(attempt)
+
     def _unsettled_attempts(self, session: Session, proposal_id: int) -> list[PublishAttempt]:
         return list(
             session.scalars(
@@ -1746,9 +1803,20 @@ class YouTubeBrowserPublisher:
                     or newer_blocking_work
                 ):
                     continue
-                transition_attempt(attempt, PublishAttemptStatus.QUEUED, now=now)
-                attempt.error_summary = None
-                attempt.expires_at = now + timedelta(days=1)
+                claimed = self._conditional_attempt_transition(
+                    session,
+                    attempt.id,
+                    PublishAttemptStatus.BLOCKED_SESSION,
+                    PublishAttemptStatus.QUEUED,
+                    now=now,
+                    values={
+                        "error_summary": None,
+                        "expires_at": now + timedelta(days=1),
+                    },
+                )
+                if not claimed:
+                    continue
+                self._refresh_attempt(session, attempt)
                 requeued += 1
                 audit(
                     session,
@@ -1791,15 +1859,22 @@ class YouTubeBrowserPublisher:
                 if attempt_status_of(attempt) is not PublishAttemptStatus.SUBMITTING:
                     continue
                 proposal = session.get(Proposal, attempt.proposal_id)
-                transition_attempt(
-                    attempt,
+                claimed = self._conditional_attempt_transition(
+                    session,
+                    attempt.id,
+                    PublishAttemptStatus.SUBMITTING,
                     PublishAttemptStatus.SUBMITTED_UNVERIFIED,
                     now=now,
+                    values={
+                        "error_summary": (
+                            "Submission was interrupted before a result was recorded; "
+                            "verify the post on YouTube before retrying."
+                        )
+                    },
                 )
-                attempt.error_summary = (
-                    "Submission was interrupted before a result was recorded; "
-                    "verify the post on YouTube before retrying."
-                )
+                if not claimed:
+                    continue
+                self._refresh_attempt(session, attempt)
                 recovered += 1
                 if proposal is not None and proposal.status == ProposalStatus.PUBLISHING.value:
                     require_transition(proposal.status, ProposalStatus.PUBLISH_UNVERIFIED)
@@ -1851,10 +1926,19 @@ class YouTubeBrowserPublisher:
                 # Runway never handles itself) happens before the composer is
                 # touched. Persist it as a session block so the queue stays
                 # paused until a human resolves it and explicitly resumes.
-                self._record_preflight_failure(attempt_id, f"{type(exc).__name__}: {exc}")
+                if not self._record_preflight_failure(
+                    attempt_id,
+                    f"{type(exc).__name__}: {exc}",
+                ):
+                    raise StalePublishAttempt(
+                        f"publish attempt {attempt_id} was claimed before preflight failed"
+                    ) from exc
                 raise
             if not session_status.valid:
-                self._record_preflight_failure(attempt_id, session_status.detail)
+                if not self._record_preflight_failure(attempt_id, session_status.detail):
+                    raise StalePublishAttempt(
+                        f"publish attempt {attempt_id} was claimed before preflight failed"
+                    )
                 raise ValueError(session_status.detail)
             post = self._consume_queued_attempt(attempt_id)
             try:
@@ -2464,7 +2548,22 @@ class YouTubeBrowserPublisher:
             if attempt is None:
                 return
             current = attempt_status_of(attempt)
-            if current is not PublishAttemptStatus.SUBMITTING:
+            claimed = False
+            if current is PublishAttemptStatus.SUBMITTING:
+                claimed = self._conditional_attempt_transition(
+                    session,
+                    attempt_id,
+                    PublishAttemptStatus.SUBMITTING,
+                    PublishAttemptStatus.FAILED_BEFORE_SUBMISSION,
+                    now=now,
+                    values={"error_summary": detail[:2000]},
+                )
+                if claimed:
+                    self._refresh_attempt(session, attempt)
+            if not claimed:
+                if current is PublishAttemptStatus.SUBMITTING:
+                    self._refresh_attempt(session, attempt)
+                    current = attempt_status_of(attempt)
                 # Another process (CLI vs app) already settled this attempt,
                 # e.g. interrupted-submission recovery. Keep the failure detail
                 # as evidence without writing an illegal state change.
@@ -2477,12 +2576,6 @@ class YouTubeBrowserPublisher:
                 )
                 return
             proposal = session.get(Proposal, attempt.proposal_id)
-            transition_attempt(
-                attempt,
-                PublishAttemptStatus.FAILED_BEFORE_SUBMISSION,
-                now=now,
-            )
-            attempt.error_summary = detail[:2000]
             if proposal and proposal.status == ProposalStatus.PUBLISHING.value:
                 require_transition(proposal.status, ProposalStatus.PUBLISH_FAILED)
                 proposal.status = ProposalStatus.PUBLISH_FAILED.value
@@ -2502,17 +2595,23 @@ class YouTubeBrowserPublisher:
                     {"attempt_id": attempt.id, "error": detail[:500]},
                 )
 
-    def _record_preflight_failure(self, attempt_id: int, detail: str) -> None:
+    def _record_preflight_failure(self, attempt_id: int, detail: str) -> bool:
+        now = datetime.now(UTC)
         with self.database.session() as session:
             attempt = session.get(PublishAttempt, attempt_id)
             if attempt is None or attempt_status_of(attempt) is not PublishAttemptStatus.QUEUED:
-                return
-            transition_attempt(
-                attempt,
+                return False
+            claimed = self._conditional_attempt_transition(
+                session,
+                attempt_id,
+                PublishAttemptStatus.QUEUED,
                 PublishAttemptStatus.BLOCKED_SESSION,
-                now=datetime.now(UTC),
+                now=now,
+                values={"error_summary": detail[:2000]},
             )
-            attempt.error_summary = detail[:2000]
+            if not claimed:
+                return False
+            self._refresh_attempt(session, attempt)
             audit(
                 session,
                 "youtube_queue_blocked",
@@ -2520,6 +2619,7 @@ class YouTubeBrowserPublisher:
                 attempt.proposal_id,
                 {"attempt_id": attempt.id, "error": detail[:500]},
             )
+        return True
 
     def _consume_confirmation(
         self,
@@ -2838,6 +2938,46 @@ class YouTubeBrowserPublisher:
                 if receipt.verified
                 else ProposalStatus.PUBLISH_UNVERIFIED
             )
+            attempt_target = (
+                PublishAttemptStatus.VERIFIED
+                if receipt.verified
+                else PublishAttemptStatus.SUBMITTED_UNVERIFIED
+            )
+            claimed = self._conditional_attempt_transition(
+                session,
+                attempt_id,
+                PublishAttemptStatus.SUBMITTING,
+                attempt_target,
+                now=now,
+                values={
+                    "external_id": receipt.external_id,
+                    "external_url": receipt.external_url,
+                    "screenshot_paths_json": json.dumps(receipt.screenshot_paths),
+                    "error_summary": None if receipt.verified else receipt.detail,
+                },
+            )
+            if not claimed:
+                self._refresh_attempt(session, attempt)
+                session.refresh(proposal)
+                current = attempt_status_of(attempt)
+                self._record_late_outcome(
+                    session,
+                    attempt,
+                    current,
+                    kind="receipt",
+                    detail=receipt.detail,
+                    receipt=receipt,
+                )
+                return PublishResult(
+                    proposal_id=proposal.id,
+                    status=proposal.status,
+                    external_id=receipt.external_id,
+                    detail=(
+                        f"publish attempt {attempt.id} was already {current.value} "
+                        f"when its receipt arrived; recorded for review: {receipt.detail}"
+                    ),
+                )
+            self._refresh_attempt(session, attempt)
             require_transition(proposal.status, target)
             old_status = proposal.status
             proposal.status = target.value
@@ -2845,19 +2985,6 @@ class YouTubeBrowserPublisher:
             proposal.external_post_url = receipt.external_url
             if receipt.verified:
                 proposal.scheduled_verified_at = now
-            transition_attempt(
-                attempt,
-                (
-                    PublishAttemptStatus.VERIFIED
-                    if receipt.verified
-                    else PublishAttemptStatus.SUBMITTED_UNVERIFIED
-                ),
-                now=now,
-            )
-            attempt.external_id = receipt.external_id
-            attempt.external_url = receipt.external_url
-            attempt.screenshot_paths_json = json.dumps(receipt.screenshot_paths)
-            attempt.error_summary = None if receipt.verified else receipt.detail
             session.add(
                 ProposalEvent(
                     proposal_id=proposal.id,
