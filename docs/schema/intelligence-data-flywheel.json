@@ -9389,6 +9389,14 @@
             ],
             "name": "ix_publish_attempts_status",
             "unique": false
+          },
+          {
+            "columns": [
+              "proposal_id",
+              "publisher"
+            ],
+            "name": "uq_publish_attempts_live_proposal_publisher",
+            "unique": true
           }
         ],
         "unique_constraints": [
@@ -11186,7 +11194,7 @@
     }
   },
   "contract_version": "runway-schema-contract-v1",
-  "fingerprint": "b70dadf3387170f628f8f1f280e0ac05b7063d60c99d379fe249864add4732be",
-  "migration": "0012_creator_platforms",
+  "fingerprint": "f73abbcb7ac222a98d21dbe42a01d380a116ba38f520f32a371bceb5d3dcf742",
+  "migration": "0013_publish_attempt_live_singleton",
   "table_count": 66
 }

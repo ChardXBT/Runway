@@ -10,16 +10,18 @@ import secrets
 import shutil
 import subprocess
 import threading
+from collections.abc import Callable
 from contextlib import suppress
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
-from typing import Any, Protocol, cast
+from typing import Any, Protocol, TypeVar, cast
 from urllib.parse import urljoin, urlparse, urlunparse
 from zoneinfo import ZoneInfo
 
 from PIL import Image
 from pydantic import BaseModel, Field
 from sqlalchemy import desc, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from runway.config import Settings
@@ -36,7 +38,7 @@ from runway.db.models import (
 from runway.db.repositories import audit, get_channel, publish_attempt_may_be_unsettled
 from runway.domain.enums import ProposalStatus, PublishAttemptStatus
 from runway.domain.state_machine import (
-    ATTEMPT_PENDING_STATUSES,
+    ATTEMPT_ACTIVE_STATUSES,
     ATTEMPT_PRE_SUBMISSION_STATUSES,
     attempt_status_of,
     require_transition,
@@ -125,6 +127,7 @@ class QueuedAttemptInvalidated(StalePublishAttempt):
 
 
 logger = logging.getLogger(__name__)
+T = TypeVar("T")
 
 # A `submitting` row younger than this could still belong to a live submission
 # in another process (the CLI and the app share the database); older rows are
@@ -1374,39 +1377,68 @@ class YouTubeBrowserPublisher:
         token_hash = self._token_hash(token)
         now = datetime.now(UTC)
         expires = now + timedelta(minutes=self.settings.publisher_confirmation_ttl_minutes)
-        with self.database.session() as session:
-            for attempt in session.scalars(
-                select(PublishAttempt).where(
-                    PublishAttempt.proposal_id == proposal_id,
-                    PublishAttempt.status == PublishAttemptStatus.PREPARED.value,
+
+        def insert_preparation() -> int:
+            with self.database.session() as session:
+                unsettled = self._unsettled_attempts(session, proposal_id)
+                unknown = next(
+                    (
+                        attempt
+                        for attempt in unsettled
+                        if attempt_status_of(attempt) is PublishAttemptStatus.UNKNOWN
+                    ),
+                    None,
                 )
-            ):
-                if attempt_status_of(attempt) is not PublishAttemptStatus.PREPARED:
-                    continue
-                transition_attempt(attempt, PublishAttemptStatus.SUPERSEDED, now=now)
-            attempt = PublishAttempt(
-                proposal_id=proposal_id,
-                publisher=self.publisher_name,
-                status=PublishAttemptStatus.PREPARED.value,
-                confirmation_token_hash=token_hash,
-                payload_hash=payload_hash,
-                planned_publish_at=post.planned_publish_at,
-                expires_at=expires,
-            )
-            session.add(attempt)
-            session.flush()
-            attempt_id = attempt.id
-            audit(
-                session,
-                "youtube_publish_prepared",
-                "proposal",
-                proposal_id,
-                {
-                    "attempt_id": attempt.id,
-                    "expires_at": expires.isoformat(),
-                    "network_submission": False,
-                },
-            )
+                if unknown is not None:
+                    raise ValueError(
+                        f"publish attempt {unknown.id} for proposal {proposal_id} is in an "
+                        "unknown state; verify the post on YouTube and resolve that attempt "
+                        "before scheduling it again"
+                    )
+                active = next(
+                    (
+                        attempt
+                        for attempt in unsettled
+                        if attempt_status_of(attempt) in ATTEMPT_ACTIVE_STATUSES
+                    ),
+                    None,
+                )
+                if active is not None:
+                    raise ValueError(
+                        f"publish attempt {active.id} for proposal {proposal_id} is already "
+                        f"{attempt_status_of(active).value}; finish or resolve that attempt "
+                        "before preparing another scheduling confirmation"
+                    )
+                for attempt in unsettled:
+                    if attempt_status_of(attempt) is not PublishAttemptStatus.PREPARED:
+                        continue
+                    transition_attempt(attempt, PublishAttemptStatus.SUPERSEDED, now=now)
+                attempt = PublishAttempt(
+                    proposal_id=proposal_id,
+                    publisher=self.publisher_name,
+                    status=PublishAttemptStatus.PREPARED.value,
+                    confirmation_token_hash=token_hash,
+                    payload_hash=payload_hash,
+                    planned_publish_at=post.planned_publish_at,
+                    expires_at=expires,
+                )
+                session.add(attempt)
+                session.flush()
+                attempt_id = attempt.id
+                audit(
+                    session,
+                    "youtube_publish_prepared",
+                    "proposal",
+                    proposal_id,
+                    {
+                        "attempt_id": attempt.id,
+                        "expires_at": expires.isoformat(),
+                        "network_submission": False,
+                    },
+                )
+                return attempt_id
+
+        attempt_id = self._with_live_attempt_conflict_retry(insert_preparation)
         return PublishPreparation(
             attempt_id=attempt_id,
             proposal_id=proposal_id,
@@ -1459,14 +1491,18 @@ class YouTubeBrowserPublisher:
         self._require_enabled()
         preflight = self._publishing_preflight(proposal_id)
         now = datetime.now(UTC)
-        with self.database.session() as session:
-            attempt = self._queue_preflight_in_session(
-                session,
-                preflight,
-                trigger=trigger,
-                now=now,
-            )
-            return self._attempt_dict(attempt)
+
+        def insert_attempt() -> dict[str, object]:
+            with self.database.session() as session:
+                attempt = self._queue_preflight_in_session(
+                    session,
+                    preflight,
+                    trigger=trigger,
+                    now=now,
+                )
+                return self._attempt_dict(attempt)
+
+        return self._with_live_attempt_conflict_retry(insert_attempt)
 
     def queue_attempts(self, proposal_ids: list[int]) -> list[dict[str, object]]:
         """Validate an ordered Lineup batch before persisting any queue requests."""
@@ -1474,17 +1510,59 @@ class YouTubeBrowserPublisher:
         self._require_enabled()
         preflights = [self._publishing_preflight(proposal_id) for proposal_id in unique_ids]
         now = datetime.now(UTC)
-        with self.database.session() as session:
-            attempts = [
-                self._queue_preflight_in_session(
-                    session,
-                    preflight,
-                    trigger="human_lineup_push",
-                    now=now,
+
+        def insert_attempts() -> list[dict[str, object]]:
+            with self.database.session() as session:
+                attempts = [
+                    self._queue_preflight_in_session(
+                        session,
+                        preflight,
+                        trigger="human_lineup_push",
+                        now=now,
+                    )
+                    for preflight in preflights
+                ]
+                return [self._attempt_dict(attempt) for attempt in attempts]
+
+        return self._with_live_attempt_conflict_retry(insert_attempts)
+
+    def _with_live_attempt_conflict_retry(self, operation: Callable[[], T]) -> T:
+        """Re-read the winner after losing the database live-slot race.
+
+        SQLite partial unique indexes serialize competing INSERTs even when both
+        transactions read an empty slot before either one wrote. The losing
+        transaction must be rolled back before it can see the winner, so the
+        retry is the whole small queue/prepare transaction rather than a repeat
+        of only the INSERT.
+        """
+        for conflict_retry in range(3):
+            try:
+                return operation()
+            except IntegrityError as exc:
+                if not self._is_live_attempt_conflict(exc) or conflict_retry == 2:
+                    raise
+                logger.info("retrying publish attempt insert after live-slot conflict")
+        raise RuntimeError("publish attempt conflict retry did not run")
+
+    @staticmethod
+    def _is_live_attempt_conflict(exc: IntegrityError) -> bool:
+        message = str(exc.orig or exc)
+        return "uq_publish_attempts_live_proposal_publisher" in message or (
+            "publish_attempts.proposal_id" in message and "publish_attempts.publisher" in message
+        )
+
+    def _unsettled_attempts(self, session: Session, proposal_id: int) -> list[PublishAttempt]:
+        return list(
+            session.scalars(
+                select(PublishAttempt)
+                .where(
+                    PublishAttempt.proposal_id == proposal_id,
+                    PublishAttempt.publisher == self.publisher_name,
+                    publish_attempt_may_be_unsettled(),
                 )
-                for preflight in preflights
-            ]
-            return [self._attempt_dict(attempt) for attempt in attempts]
+                .order_by(desc(PublishAttempt.id))
+            ).all()
+        )
 
     def _queue_preflight_in_session(
         self,
@@ -1496,15 +1574,7 @@ class YouTubeBrowserPublisher:
     ) -> PublishAttempt:
         proposal_id = preflight.post.proposal_id
         self.recover_interrupted_attempts(session)
-        unsettled = session.scalars(
-            select(PublishAttempt)
-            .where(
-                PublishAttempt.proposal_id == proposal_id,
-                PublishAttempt.publisher == self.publisher_name,
-                publish_attempt_may_be_unsettled(),
-            )
-            .order_by(desc(PublishAttempt.id))
-        ).all()
+        unsettled = self._unsettled_attempts(session, proposal_id)
         # Fail closed: a row resolving to UNKNOWN may be a corrupt pending or
         # in-flight submission; queueing a fresh attempt beside it could
         # double-schedule the post on YouTube.
@@ -1522,11 +1592,14 @@ class YouTubeBrowserPublisher:
                 "unknown state; verify the post on YouTube and resolve that attempt "
                 "before scheduling it again"
             )
+        # Queued and submitting rows occupy the submission slot. A session-
+        # blocked row does too: returning it is idempotent and keeps the queue
+        # paused instead of creating a second live row beside it.
         existing = next(
             (
                 attempt
                 for attempt in unsettled
-                if attempt_status_of(attempt) in ATTEMPT_PENDING_STATUSES
+                if attempt_status_of(attempt) in ATTEMPT_ACTIVE_STATUSES
             ),
             None,
         )
