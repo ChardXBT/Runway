@@ -111,7 +111,7 @@ class TokenStore:
             key = self.key_path.read_bytes().strip()
             if key:
                 return key
-        if self.store_path.is_file() and self.store_path.stat().st_size > 0:
+        if self.store_path.is_file():
             raise TokenStoreError(
                 "platform token key file is missing while an encrypted token "
                 "store exists; restore data/secrets/token.key for recovery or "
@@ -308,6 +308,8 @@ class TokenStore:
 
     def load(self, token_ref: str) -> TokenSet | None:
         with self.locked():
+            if not self.store_path.is_file():
+                return None
             fernet = self._fernet()
             payload = self._read_store(fernet)
             entry = payload.get(token_ref)

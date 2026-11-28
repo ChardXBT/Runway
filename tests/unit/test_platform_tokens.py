@@ -136,6 +136,32 @@ def test_load_missing_ref_returns_none(tmp_path: Path) -> None:
     assert store.load("does-not-exist") is None
 
 
+def test_load_missing_ref_does_not_create_key_or_store(tmp_path: Path) -> None:
+    secrets_dir = tmp_path / "secrets"
+    store = TokenStore(secrets_dir)
+
+    assert store.load("does-not-exist") is None
+
+    assert not store.key_path.exists()
+    assert not store.store_path.exists()
+
+
+def test_load_empty_blob_with_missing_key_does_not_create_replacement_key(
+    tmp_path: Path,
+) -> None:
+    secrets_dir = tmp_path / "secrets"
+    secrets_dir.mkdir(parents=True)
+    (secrets_dir / "platform-tokens.json").write_bytes(b"")
+    store = TokenStore(secrets_dir)
+
+    with pytest.raises(TokenStoreError):
+        store.load("ref")
+
+    assert not store.key_path.exists()
+    assert store.store_path.read_bytes() == b""
+    assert _quarantine_dirs(secrets_dir) == []
+
+
 def _quarantine_dirs(secrets_dir: Path) -> list[Path]:
     root = secrets_dir / "quarantine"
     if not root.is_dir():
