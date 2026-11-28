@@ -16,6 +16,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+import runway.publishing.youtube as youtube_module
 from runway.analysis.service import AnalysisService
 from runway.api.proposal_routes import build_proposal_router
 from runway.capture.service import CaptureService
@@ -24,6 +25,7 @@ from runway.db.base import Database
 from runway.db.models import AuditEvent, CandidateImage, MediaAsset, Proposal, PublishAttempt
 from runway.db.repositories import get_channel
 from runway.discovery.service import DiscoveryService
+from runway.domain.enums import PublishAttemptStatus
 from runway.intelligence.profile import StyleProfileService
 from runway.proposals.service import ProposalService
 from runway.publishing.base import PreparedPost, PublisherSessionStatus
@@ -389,6 +391,113 @@ async def test_independent_processes_cannot_consume_one_prepared_confirmation(
             )
         ).all()
     assert len(events) == 1
+
+
+@pytest.mark.asyncio
+async def test_new_preparation_cannot_overwrite_a_claimed_confirmation(
+    database: Database,
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    proposal_id = await _scheduled_proposal(database, settings)
+    enabled_settings = _authorized_settings(settings)
+    publisher = YouTubeBrowserPublisher(database, enabled_settings, FakeYouTubeAdapter())
+    preparation = await publisher.prepare_attempt(proposal_id)
+
+    prepare_at_supersede = threading.Event()
+    release_prepare = threading.Event()
+    schedule_started = threading.Event()
+    finish_schedule = threading.Event()
+
+    original_transition = youtube_module.transition_attempt
+
+    def gated_transition(
+        attempt: PublishAttempt,
+        new_status: PublishAttemptStatus,
+        *,
+        now: datetime,
+    ) -> PublishAttemptStatus:
+        if new_status is PublishAttemptStatus.SUPERSEDED and attempt.id == preparation.attempt_id:
+            prepare_at_supersede.set()
+            release_prepare.wait(timeout=10)
+        return original_transition(attempt, new_status, now=now)
+
+    class BlockingAdapter(FakeYouTubeAdapter):
+        async def schedule(self, post: PreparedPost) -> BrowserScheduleReceipt:
+            self.schedule_calls.append(post)
+            schedule_started.set()
+            finish_schedule.wait(timeout=10)
+            return self.schedule_receipt
+
+    monkeypatch.setattr(youtube_module, "transition_attempt", gated_transition)
+    prepare_database = Database(settings)
+    confirm_database = Database(settings)
+    confirm_adapter = BlockingAdapter()
+    prepare_publisher = YouTubeBrowserPublisher(
+        prepare_database,
+        enabled_settings,
+        FakeYouTubeAdapter(),
+    )
+    confirm_publisher = YouTubeBrowserPublisher(
+        confirm_database,
+        enabled_settings,
+        confirm_adapter,
+    )
+    outcomes: dict[str, tuple[str, str]] = {}
+
+    def run_prepare() -> None:
+        try:
+            result = asyncio.run(prepare_publisher.prepare_attempt(proposal_id))
+        except Exception as exc:  # race assertions need the remote thread's exception type
+            outcomes["prepare"] = ("error", type(exc).__name__)
+        else:
+            outcomes["prepare"] = ("success", str(result.attempt_id))
+
+    def run_confirm() -> None:
+        try:
+            result = asyncio.run(
+                confirm_publisher.confirm_schedule(
+                    preparation.attempt_id,
+                    confirmation_token=preparation.confirmation_token,
+                    confirmation_phrase=preparation.confirmation_phrase,
+                )
+            )
+        except Exception as exc:
+            outcomes["confirm"] = ("error", type(exc).__name__)
+        else:
+            outcomes["confirm"] = ("success", result.status)
+
+    prepare_thread = threading.Thread(target=run_prepare, daemon=True)
+    confirm_thread = threading.Thread(target=run_confirm, daemon=True)
+    try:
+        prepare_thread.start()
+        assert prepare_at_supersede.wait(timeout=10)
+        confirm_thread.start()
+        assert schedule_started.wait(timeout=10)
+
+        release_prepare.set()
+        prepare_thread.join(timeout=10)
+        assert not prepare_thread.is_alive()
+        assert outcomes["prepare"] == ("error", "StalePublishAttempt")
+        with database.session() as session:
+            claimed = session.get(PublishAttempt, preparation.attempt_id)
+            assert claimed is not None
+            assert claimed.status == "submitting"
+            assert claimed.submitted_at is not None
+            assert claimed.completed_at is None
+            assert len(session.scalars(select(PublishAttempt)).all()) == 1
+    finally:
+        release_prepare.set()
+        finish_schedule.set()
+        prepare_thread.join(timeout=5)
+        confirm_thread.join(timeout=5)
+        prepare_database.engine.dispose()
+        confirm_database.engine.dispose()
+
+    assert not confirm_thread.is_alive()
+    assert outcomes["confirm"] == ("success", "externally_scheduled")
+    assert len(confirm_adapter.schedule_calls) == 1
+    assert publisher.attempt_status(preparation.attempt_id)["status"] == "verified"
 
 
 @pytest.mark.asyncio

@@ -1415,7 +1415,7 @@ class YouTubeBrowserPublisher:
                 for attempt in unsettled:
                     if attempt_status_of(attempt) is not PublishAttemptStatus.PREPARED:
                         continue
-                    transition_attempt(attempt, PublishAttemptStatus.SUPERSEDED, now=now)
+                    self._supersede_pre_submission_attempt(session, attempt, now=now)
                 attempt = PublishAttempt(
                     proposal_id=proposal_id,
                     publisher=self.publisher_name,
@@ -1529,6 +1529,52 @@ class YouTubeBrowserPublisher:
 
         return self._with_live_attempt_conflict_retry(insert_attempts)
 
+    @staticmethod
+    def _supersede_pre_submission_attempt(
+        session: Session,
+        attempt: PublishAttempt,
+        *,
+        now: datetime,
+    ) -> None:
+        """Supersede only if the live row still matches this worker's read.
+
+        The conditional UPDATE must reach SQLite before this transaction's first
+        flush. Otherwise a worker that read `prepared` before another process
+        claimed submission could overwrite `submitting` with its stale ORM row.
+        """
+        current = attempt_status_of(attempt)
+        if current not in ATTEMPT_PRE_SUBMISSION_STATUSES:
+            raise StalePublishAttempt(
+                f"publish attempt {attempt.id} changed before it could be superseded"
+            )
+        require_attempt_transition(current, PublishAttemptStatus.SUPERSEDED)
+        row_matches = [
+            PublishAttempt.id == attempt.id,
+            PublishAttempt.status == current.value,
+            PublishAttempt.submitted_at.is_(None),
+        ]
+        if current is PublishAttemptStatus.BLOCKED_SESSION:
+            row_matches.append(PublishAttempt.completed_at.is_not(None))
+        else:
+            row_matches.append(PublishAttempt.completed_at.is_(None))
+        with session.no_autoflush:
+            transition_attempt(attempt, PublishAttemptStatus.SUPERSEDED, now=now)
+            result = cast(
+                CursorResult[Any],
+                session.execute(
+                    update(PublishAttempt)
+                    .where(*row_matches)
+                    .values(
+                        status=PublishAttemptStatus.SUPERSEDED.value,
+                        completed_at=now,
+                    )
+                ),
+            )
+        if result.rowcount != 1:
+            raise StalePublishAttempt(
+                f"publish attempt {attempt.id} changed before it could be superseded"
+            )
+
     def _with_live_attempt_conflict_retry(self, operation: Callable[[], T]) -> T:
         """Re-read the winner after losing the database live-slot race.
 
@@ -1617,7 +1663,7 @@ class YouTubeBrowserPublisher:
         ):
             if attempt_status_of(prepared) is not PublishAttemptStatus.PREPARED:
                 continue
-            transition_attempt(prepared, PublishAttemptStatus.SUPERSEDED, now=now)
+            self._supersede_pre_submission_attempt(session, prepared, now=now)
         attempt = PublishAttempt(
             proposal_id=proposal_id,
             publisher=self.publisher_name,
@@ -2239,7 +2285,7 @@ class YouTubeBrowserPublisher:
         for attempt in attempts:
             if attempt_status_of(attempt) not in ATTEMPT_PRE_SUBMISSION_STATUSES:
                 continue
-            transition_attempt(attempt, PublishAttemptStatus.SUPERSEDED, now=now)
+            YouTubeBrowserPublisher._supersede_pre_submission_attempt(session, attempt, now=now)
             attempt.error_summary = "Superseded by a confirmed Lineup change."
             invalidated += 1
         return invalidated
