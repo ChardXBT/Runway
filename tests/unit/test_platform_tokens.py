@@ -166,7 +166,11 @@ def _quarantine_dirs(secrets_dir: Path) -> list[Path]:
     root = secrets_dir / "quarantine"
     if not root.is_dir():
         return []
-    return sorted(path for path in root.iterdir() if path.is_dir())
+    return sorted(
+        path
+        for path in root.iterdir()
+        if path.is_dir() and path.name != ".token-store-recovery-pending"
+    )
 
 
 def _tamper_store_blob(store: TokenStore) -> bytes:
@@ -525,3 +529,123 @@ def test_empty_store_blob_is_treated_as_unreadable_and_quarantined(tmp_path: Pat
     assert (quarantined[0] / "platform-tokens.json").read_bytes() == b""
     assert (quarantined[0] / "token.key").read_bytes() == original_key
     assert store.load(replacement_ref) is not None
+
+
+@pytest.mark.parametrize(
+    "crash_point",
+    [
+        "copy_store",
+        "copy_key",
+        "write_manifest",
+        "finalize_quarantine",
+        "unlink_key",
+        "unlink_store",
+    ],
+)
+def test_crash_after_each_ordered_quarantine_operation_retries_without_duplicate(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    crash_point: str,
+) -> None:
+    secrets_dir = tmp_path / "secrets"
+    store = TokenStore(secrets_dir)
+    store.store(store.new_token_ref(), _token())
+    original_key = store.key_path.read_bytes()
+    tampered_blob = _tamper_store_blob(store)
+    original_replace = os.replace
+    original_unlink = os.unlink
+    pending_name = ".token-store-recovery-pending"
+
+    def replace_then_maybe_crash(
+        source: str | os.PathLike[str], destination: str | os.PathLike[str]
+    ) -> None:
+        result = original_replace(source, destination)
+        source_path = Path(source)
+        destination_path = Path(destination)
+        in_pending = destination_path.parent.name == pending_name
+        should_crash = (
+            (
+                crash_point == "copy_store"
+                and in_pending
+                and destination_path.name == store.store_path.name
+            )
+            or (
+                crash_point == "copy_key"
+                and in_pending
+                and destination_path.name == store.key_path.name
+            )
+            or (
+                crash_point == "write_manifest"
+                and in_pending
+                and destination_path.name == "recovery.json"
+            )
+            or (crash_point == "finalize_quarantine" and source_path.name == pending_name)
+        )
+        if should_crash:
+            raise RuntimeError(f"simulated crash after {crash_point}")
+        return result
+
+    def unlink_then_maybe_crash(path: str | os.PathLike[str]) -> None:
+        result = original_unlink(path)
+        unlinked = Path(path)
+        should_crash = (crash_point == "unlink_key" and unlinked == store.key_path) or (
+            crash_point == "unlink_store" and unlinked == store.store_path
+        )
+        if should_crash:
+            raise RuntimeError(f"simulated crash after {crash_point}")
+        return result
+
+    monkeypatch.setattr(os, "replace", replace_then_maybe_crash)
+    monkeypatch.setattr(os, "unlink", unlink_then_maybe_crash)
+
+    with pytest.raises(RuntimeError, match="simulated crash"):
+        store.quarantine_unreadable()
+
+    if crash_point in {"copy_store", "copy_key", "write_manifest", "finalize_quarantine"}:
+        assert store.store_path.read_bytes() == tampered_blob
+        assert store.key_path.read_bytes() == original_key
+    elif crash_point == "unlink_key":
+        assert not store.key_path.exists()
+        assert store.store_path.read_bytes() == tampered_blob
+    else:
+        assert not store.key_path.exists()
+        assert not store.store_path.exists()
+
+    if crash_point in {"finalize_quarantine", "unlink_key", "unlink_store"}:
+        completed = _quarantine_dirs(secrets_dir)
+        assert len(completed) == 1
+        assert (completed[0] / "platform-tokens.json").read_bytes() == tampered_blob
+        assert (completed[0] / "token.key").read_bytes() == original_key
+        assert (completed[0] / "recovery.json").is_file()
+
+    monkeypatch.undo()
+    restarted = TokenStore(secrets_dir)
+    for _ in range(2):
+        restarted.quarantine_unreadable()
+
+    quarantined = _quarantine_dirs(secrets_dir)
+    assert len(quarantined) == 1
+    assert (quarantined[0] / "platform-tokens.json").read_bytes() == tampered_blob
+    assert (quarantined[0] / "token.key").read_bytes() == original_key
+    assert (quarantined[0] / "recovery.json").is_file()
+    assert not (secrets_dir / "quarantine" / pending_name).exists()
+    assert not store.store_path.exists()
+    assert not store.key_path.exists()
+
+
+def test_quarantine_preserves_large_binary_ciphertext_byte_for_byte(tmp_path: Path) -> None:
+    secrets_dir = tmp_path / "secrets"
+    secrets_dir.mkdir(parents=True)
+    key = Fernet.generate_key() + b"\n"
+    secrets_dir.joinpath("token.key").write_bytes(key)
+    large_blob = bytes(range(256)) * 4097 + b"\x00\xff\xf0\x9f\x9a\x80\n"
+    secrets_dir.joinpath("platform-tokens.json").write_bytes(large_blob)
+    store = TokenStore(secrets_dir)
+
+    recovery = store.quarantine_unreadable()
+
+    assert recovery is not None
+    assert (recovery.quarantine_dir / "platform-tokens.json").read_bytes() == large_blob
+    assert (recovery.quarantine_dir / "token.key").read_bytes() == key
+    assert not store.store_path.exists()
+    assert not store.key_path.exists()
