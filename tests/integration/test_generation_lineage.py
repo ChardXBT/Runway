@@ -14,6 +14,7 @@ from runway.db.base import Database
 from runway.db.job_leases import LeaseLost, lease_claim_fields, new_owner_token
 from runway.db.models import (
     CandidateImage,
+    Channel,
     GeneratedAssetLineage,
     ImageGenerationRun,
     IntelligenceAgentRun,
@@ -169,6 +170,72 @@ async def test_image_generation_entrypoint_closes_crashed_workspace_and_complete
         assert new_search.owner_token
         assert new_search.heartbeat_at is not None
         assert new_search.lease_expires_at is not None
+
+
+def test_generated_workspace_recovery_does_not_close_another_channel_generation(
+    database: Database,
+    settings: Settings,
+) -> None:
+    now = datetime.now(UTC)
+    owner = new_owner_token()
+    lease = lease_claim_fields(owner, lease_duration=timedelta(minutes=5), now=now)
+    with database.session() as session:
+        channel_id = get_channel(session, settings.channel_handle).id
+        other_channel = Channel(
+            name="Other Studio",
+            handle="other-studio",
+            youtube_channel_id=None,
+            timezone="UTC",
+            default_post_time="09:00",
+            planning_horizon_days=0,
+            duplicate_window_days=180,
+        )
+        session.add(other_channel)
+        session.flush()
+        other_generation = ImageGenerationRun(
+            channel_id=other_channel.id,
+            provider="mock",
+            model="mock-image",
+            model_version="1",
+            capability="text_to_image",
+            creative_brief_json="{}",
+            status="running",
+            started_at=now - timedelta(minutes=10),
+        )
+        session.add(other_generation)
+        session.flush()
+        other_generation_id = other_generation.id
+        stale_search = SearchRun(
+            channel_id=channel_id,
+            style_profile_id=None,
+            query_plan_json=json.dumps(
+                {
+                    "source": "image_generation",
+                    "generation_run_id": other_generation_id,
+                }
+            ),
+            provider="generated:mock",
+            status="running",
+            started_at=now - timedelta(minutes=10),
+            owner_token=owner,
+            heartbeat_at=now - timedelta(minutes=10),
+            lease_expires_at=now - timedelta(seconds=1),
+            lease_version=lease["lease_version"],
+        )
+        session.add(stale_search)
+        session.flush()
+        stale_search_id = stale_search.id
+
+    assert recover_stale_search_runs(database, settings) == 1
+
+    with database.session() as session:
+        search = session.get(SearchRun, stale_search_id)
+        generation = session.get(ImageGenerationRun, other_generation_id)
+        assert search is not None
+        assert search.status == "failed"
+        assert generation is not None
+        assert generation.status == "running"
+        assert generation.completed_at is None
 
 
 @pytest.mark.asyncio

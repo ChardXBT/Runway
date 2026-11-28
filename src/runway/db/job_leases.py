@@ -72,12 +72,13 @@ def run_lease_expired(
     lease_expires_at = aware_utc(run.lease_expires_at) if run.lease_expires_at else None
     heartbeat_at = aware_utc(run.heartbeat_at) if run.heartbeat_at else None
     started_at = aware_utc(run.started_at)
-    if run.owner_token is None and (lease_expires_at is not None or heartbeat_at is not None):
+    if run.owner_token is None:
+        if lease_expires_at is not None or heartbeat_at is not None:
+            return True
+        return started_at <= current - fallback_after
+    if not run.owner_token.strip() or lease_expires_at is None:
         return True
-    if lease_expires_at is not None:
-        return lease_expires_at <= current
-    reference = heartbeat_at or started_at
-    return reference <= current - fallback_after
+    return lease_expires_at <= current
 
 
 def renew_run_lease(

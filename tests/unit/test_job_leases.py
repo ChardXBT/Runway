@@ -272,6 +272,38 @@ def test_lease_expiry_not_wall_clock_start_controls_timeout_and_clock_backward_c
         assert not run_lease_expired(future_clock, now, fallback_after=timedelta(hours=6))
 
 
+def test_corrupt_owned_rows_without_a_valid_lease_fail_closed(
+    database: Database, settings: Settings
+) -> None:
+    now = datetime.now(UTC)
+    missing_lease_id = _add_search_run(
+        database,
+        settings,
+        owner_token=new_owner_token(),
+        started_at=now,
+        heartbeat_at=now,
+        lease_expires_at=None,
+        lease_version=1,
+    )
+    empty_owner_id = _add_search_run(
+        database,
+        settings,
+        owner_token="",
+        started_at=now,
+        heartbeat_at=now,
+        lease_expires_at=now + timedelta(minutes=5),
+        lease_version=1,
+    )
+
+    with database.session() as session:
+        missing_lease = session.get(SearchRun, missing_lease_id)
+        empty_owner = session.get(SearchRun, empty_owner_id)
+        assert missing_lease is not None
+        assert empty_owner is not None
+        assert run_lease_expired(missing_lease, now, fallback_after=timedelta(hours=6))
+        assert run_lease_expired(empty_owner, now, fallback_after=timedelta(hours=6))
+
+
 def test_renewal_and_terminal_writes_refuse_a_stale_claim_after_completion(
     database: Database, settings: Settings
 ) -> None:

@@ -69,6 +69,7 @@ def recover_stale_search_runs(database: Database, settings: Settings) -> int:
                         update(ImageGenerationRun)
                         .where(
                             ImageGenerationRun.id == generation_run_id,
+                            ImageGenerationRun.channel_id == row.channel_id,
                             ImageGenerationRun.status == RunStatus.RUNNING.value,
                             ImageGenerationRun.completed_at.is_(None),
                         )
