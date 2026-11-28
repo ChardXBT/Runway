@@ -2996,6 +2996,21 @@ class _PausedVerifyAdapter(FakeYouTubeAdapter):
         return self.verify_receipt
 
 
+class _BlockingScheduleAdapter(FakeYouTubeAdapter):
+    """Hold a replacement queue submission open at the publishing boundary."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.schedule_started = asyncio.Event()
+        self.release_schedule = asyncio.Event()
+
+    async def schedule(self, post: PreparedPost) -> BrowserScheduleReceipt:
+        self.schedule_calls.append(post)
+        self.schedule_started.set()
+        await self.release_schedule.wait()
+        return self.schedule_receipt
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("manual_verified", [True, False])
 @pytest.mark.parametrize("mutate_payload", [True, False])
@@ -3045,7 +3060,7 @@ async def test_manual_verification_evidence_cannot_settle_a_replacement_attempt(
             proposal_id,
             final_caption=f"{adapter.verify_calls[0].caption} replacement",
         )
-    replacement_adapter = FakeYouTubeAdapter()
+    replacement_adapter = _BlockingScheduleAdapter()
     replacement_adapter.schedule_receipt = BrowserScheduleReceipt(
         submitted=True,
         verified=False,
@@ -3058,24 +3073,26 @@ async def test_manual_verification_evidence_cannot_settle_a_replacement_attempt(
     )
     replacement_queued = replacement_publisher.queue_attempt(proposal_id)
     replacement_attempt_id = int(replacement_queued["id"])
-    replacement_result = await replacement_publisher.process_queued_attempt(replacement_attempt_id)
-    assert replacement_result.status == "publish_unverified"
+    replacement_submission = asyncio.create_task(
+        replacement_publisher.process_queued_attempt(replacement_attempt_id)
+    )
+    await asyncio.wait_for(replacement_adapter.schedule_started.wait(), timeout=5)
+    assert verification_publisher.attempt_status(replacement_attempt_id)["status"] == "submitting"
 
     adapter.release_verification.set()
     verification = await verification_task
 
-    assert replacement_attempt_id is not None
     assert verification.verified is manual_verified
-    assert verification.status == "publish_unverified"
+    assert verification.status == "publishing"
     assert "stale" in verification.detail
     assert publisher.attempt_status(original_attempt_id)["status"] == "failed_before_submission"
     replacement_status = verification_publisher.attempt_status(replacement_attempt_id)
-    assert replacement_status["status"] == "submitted_unverified"
+    assert replacement_status["status"] == "submitting"
     assert replacement_status["external_id"] is None
     with database.session() as session:
         proposal = session.get(Proposal, proposal_id)
         assert proposal is not None
-        assert proposal.status == "publish_unverified"
+        assert proposal.status == "publishing"
         assert proposal.external_post_id is None
         assert proposal.external_post_url is None
         original = session.get(PublishAttempt, original_attempt_id)
@@ -3089,8 +3106,7 @@ async def test_manual_verification_evidence_cannot_settle_a_replacement_attempt(
         replacement = session.get(PublishAttempt, replacement_attempt_id)
         assert replacement is not None
         assert replacement.submitted_at is not None
-        assert replacement.error_summary is not None
-        assert "Manual verification evidence" not in replacement.error_summary
+        assert replacement.error_summary is None
         evidence_events = session.scalars(
             select(AuditEvent).where(AuditEvent.event_type == "youtube_late_verification")
         ).all()
@@ -3106,6 +3122,13 @@ async def test_manual_verification_evidence_cannot_settle_a_replacement_attempt(
             assert details["current_payload_hash"] == details["expected_payload_hash"]
         assert details["verified"] is manual_verified
         assert details["screenshots"] == ["manual-evidence.png"]
+
+    replacement_adapter.release_schedule.set()
+    replacement_result = await replacement_submission
+    assert replacement_result.status == "publish_unverified"
+    assert verification_publisher.attempt_status(replacement_attempt_id)["status"] == (
+        "submitted_unverified"
+    )
 
     adapter.verify_receipt = BrowserScheduleReceipt(
         submitted=True,
