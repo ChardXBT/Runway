@@ -151,3 +151,81 @@ def test_cli_json_database_ids_accept_exact_sqlite_int64_max(
     for name, args in _commands(tmp_path, SQLITE_INT64_MAX):
         result = runner.invoke(app, args)
         assert result.exception is database_boundary, (name, result.output, result.exception)
+
+
+@pytest.mark.parametrize(
+    "field",
+    ["media_asset_id", "candidate_image_id", "baseline_candidate_id", "challenger_candidate_id"],
+)
+@pytest.mark.parametrize("value", [0, -1, MAX_PLUS_ONE, HUGE_ID])
+def test_study_case_schema_rejects_database_ids_outside_sqlite_int64(
+    field: str,
+    value: int,
+) -> None:
+    from pydantic import ValidationError
+
+    from runway.intelligence.studies import BlindStudyCasePlan
+
+    payload = _study_case(1)
+    payload[field] = value
+    with pytest.raises(ValidationError):
+        BlindStudyCasePlan.model_validate(payload)
+
+
+@pytest.mark.parametrize(
+    "field",
+    ["media_asset_id", "candidate_image_id", "baseline_candidate_id", "challenger_candidate_id"],
+)
+def test_study_case_schema_accepts_exact_sqlite_int64_max(field: str) -> None:
+    from runway.intelligence.studies import BlindStudyCasePlan
+
+    payload = _study_case(1)
+    payload[field] = SQLITE_INT64_MAX
+    assert getattr(BlindStudyCasePlan.model_validate(payload), field) == SQLITE_INT64_MAX
+
+
+@pytest.mark.parametrize("field", ["media_asset_id", "candidate_image_id"])
+@pytest.mark.parametrize("value", [0, -1, MAX_PLUS_ONE, HUGE_ID])
+def test_arena_case_schema_rejects_database_ids_outside_sqlite_int64(
+    field: str,
+    value: int,
+) -> None:
+    from pydantic import ValidationError
+
+    from runway.intelligence.frontier_arena import ArenaCasePlan
+
+    payload = _arena_case(1)
+    payload[field] = value
+    with pytest.raises(ValidationError):
+        ArenaCasePlan.model_validate(payload)
+
+
+@pytest.mark.parametrize("field", ["media_asset_id", "candidate_image_id"])
+def test_arena_case_schema_accepts_exact_sqlite_int64_max(field: str) -> None:
+    from runway.intelligence.frontier_arena import ArenaCasePlan
+
+    payload = _arena_case(1)
+    payload[field] = SQLITE_INT64_MAX
+    assert getattr(ArenaCasePlan.model_validate(payload), field) == SQLITE_INT64_MAX
+
+
+@pytest.mark.parametrize("value", [0, -1, MAX_PLUS_ONE, HUGE_ID])
+def test_arena_caption_candidate_schema_rejects_ids_outside_sqlite_int64(value: int) -> None:
+    from pydantic import ValidationError
+
+    from runway.intelligence.frontier_arena import ArenaArmOutput
+
+    payload = _arena_case(1)["raw_frontier"]
+    assert isinstance(payload, dict)
+    payload["caption_candidate_id"] = value
+    with pytest.raises(ValidationError):
+        ArenaArmOutput.model_validate(payload)
+
+
+def test_arena_caption_candidate_schema_accepts_exact_sqlite_int64_max() -> None:
+    from runway.intelligence.frontier_arena import ArenaArmOutput
+
+    payload = _arena_case(1)["raw_frontier"]
+    assert isinstance(payload, dict)
+    payload["caption_candidate_id"] = SQLITE_INT64_MAX
+    assert ArenaArmOutput.model_validate(payload).caption_candidate_id == SQLITE_INT64_MAX

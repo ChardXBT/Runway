@@ -97,7 +97,22 @@ def test_contact_sheet_proposal_ids_reject_values_outside_sqlite_int64(
         module.load_rows(connection, _args(**overrides))
 
 
-def test_contact_sheet_accepts_exact_sqlite_int64_max_and_valid_ids() -> None:
+@pytest.mark.parametrize(
+    "args",
+    [
+        {"candidate_run": SQLITE_INT64_MAX},
+        {"candidate_ids": str(SQLITE_INT64_MAX)},
+        {"proposal_min_id": SQLITE_INT64_MAX},
+        {"proposal_min_id": 1, "proposal_max_id": SQLITE_INT64_MAX},
+    ],
+)
+def test_contact_sheet_accepts_exact_sqlite_int64_max(args: dict[str, object]) -> None:
+    module = _load_module()
+    with _connection() as connection:
+        assert module.load_rows(connection, _args(**args)) == []
+
+
+def test_contact_sheet_valid_ids_still_load_rows() -> None:
     module = _load_module()
     with _connection() as connection:
         connection.execute(
@@ -109,7 +124,5 @@ def test_contact_sheet_accepts_exact_sqlite_int64_max_and_valid_ids() -> None:
             """
         )
         connection.execute("INSERT INTO media_assets (id, local_path) VALUES (1, 'image.png')")
-        empty = module.load_rows(connection, _args(candidate_run=SQLITE_INT64_MAX))
         rows = module.load_rows(connection, _args(candidate_ids="1"))
-    assert empty == []
     assert [row["id"] for row in rows] == [1]
