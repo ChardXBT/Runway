@@ -30,8 +30,9 @@ def _insert_attempt(
     publisher: str = PUBLISHER,
     submitted: bool = False,
     completed: bool = False,
+    prepared_at: str = "2026-10-01 00:00:00",
+    event_at: str = "2026-10-01 00:00:00",
 ) -> int:
-    now = "2026-10-01 00:00:00"
     result = connection.execute(
         text(
             "INSERT INTO publish_attempts (proposal_id, publisher, status, "
@@ -47,10 +48,10 @@ def _insert_attempt(
             "status": status,
             "token": token * 64,
             "payload": "p" * 64,
-            "now": now,
+            "now": prepared_at,
             "expires": "2026-10-02 00:00:00",
-            "submitted_at": now if submitted else None,
-            "completed_at": now if completed else None,
+            "submitted_at": event_at if submitted else None,
+            "completed_at": event_at if completed else None,
         },
     )
     return int(result.lastrowid)
@@ -125,6 +126,56 @@ def test_0013_migration_deduplicates_live_rows_and_enforces_singleton_index(
             status="queued",
             token="k",
         )
+        verified_terminal = _insert_attempt(
+            connection,
+            proposal_id=6,
+            status="verified",
+            token="l",
+            submitted=True,
+            completed=True,
+        )
+        verified_shadowed_queued = _insert_attempt(
+            connection,
+            proposal_id=6,
+            status="queued",
+            token="m",
+        )
+        verified_shadowed_submitting = _insert_attempt(
+            connection,
+            proposal_id=6,
+            status="submitting",
+            token="r",
+            submitted=True,
+        )
+        failed_terminal = _insert_attempt(
+            connection,
+            proposal_id=7,
+            status="failed_before_submission",
+            token="n",
+            submitted=True,
+            completed=True,
+        )
+        failed_shadowed_queued = _insert_attempt(
+            connection,
+            proposal_id=7,
+            status="queued",
+            token="o",
+        )
+        failed_before_retry = _insert_attempt(
+            connection,
+            proposal_id=8,
+            status="failed_before_submission",
+            token="p",
+            submitted=True,
+            completed=True,
+        )
+        legitimate_retry = _insert_attempt(
+            connection,
+            proposal_id=8,
+            status="queued",
+            token="q",
+            prepared_at="2026-10-01 00:10:00",
+        )
         other_publisher = _insert_attempt(
             connection,
             proposal_id=1,
@@ -170,6 +221,24 @@ def test_0013_migration_deduplicates_live_rows_and_enforces_singleton_index(
     assert by_id[blocked_canonical]["completed_at"] is not None
     assert by_id[blocked_newer_queued]["status"] == "superseded"
     assert by_id[blocked_newer_queued]["completed_at"] is not None
+
+    proposal_six = _attempt_rows(engine, 6)
+    by_id = {int(row["id"]): row for row in proposal_six}
+    assert by_id[verified_terminal]["status"] == "verified"
+    assert by_id[verified_shadowed_queued]["status"] == "superseded"
+    assert by_id[verified_shadowed_submitting]["status"] == "submitted_unverified"
+    assert by_id[verified_shadowed_submitting]["completed_at"] is not None
+
+    proposal_seven = _attempt_rows(engine, 7)
+    by_id = {int(row["id"]): row for row in proposal_seven}
+    assert by_id[failed_terminal]["status"] == "failed_before_submission"
+    assert by_id[failed_shadowed_queued]["status"] == "superseded"
+
+    proposal_eight = _attempt_rows(engine, 8)
+    by_id = {int(row["id"]): row for row in proposal_eight}
+    assert by_id[failed_before_retry]["status"] == "failed_before_submission"
+    assert by_id[legitimate_retry]["status"] == "queued"
+    assert by_id[legitimate_retry]["completed_at"] is None
 
     other_rows = _attempt_rows(engine, 1, publisher="other-publisher")
     assert [int(row["id"]) for row in other_rows] == [other_publisher]
