@@ -62,7 +62,10 @@ def build_intelligence_router(database: Database, settings: Settings) -> APIRout
 
     @router.get("/catalog/{post_id}/similar")
     def similar_posts(post_id: DatabaseId) -> list[dict[str, object]]:
-        return AnalysisService(database, settings).similar_posts(post_id)
+        try:
+            return AnalysisService(database, settings).similar_posts(post_id)
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @router.get("/profiles")
     def profiles() -> list[dict[str, object]]:

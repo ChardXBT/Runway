@@ -80,6 +80,7 @@ def test_api_rejects_invalid_database_ids_before_database_lookup(
         "/api/search-runs/{id}",
         "/api/candidates/{id}",
         "/api/annotations/{id}",
+        "/api/catalog/{id}/similar",
         "/api/profiles/{id}",
         "/api/platforms/sync-runs/{id}",
         "/api/platforms/accounts/{id}/sync-runs",
