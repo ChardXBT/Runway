@@ -101,7 +101,7 @@ def database_stats(path: Path) -> dict[str, Any]:
             revision = row[0] if row else None
         integrity = connection.execute("PRAGMA integrity_check").fetchone()[0]
         foreign_key_violation_count = 0
-        foreign_key_violations_preview = []
+        foreign_key_violations_preview: list[tuple[Any, ...]] = []
         for row in connection.execute("PRAGMA foreign_key_check"):
             foreign_key_violation_count += 1
             if len(foreign_key_violations_preview) < 20:
