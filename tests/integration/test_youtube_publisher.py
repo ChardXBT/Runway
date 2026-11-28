@@ -34,7 +34,7 @@ from runway.db.models import (
 )
 from runway.db.repositories import get_channel
 from runway.discovery.service import DiscoveryService
-from runway.domain.enums import PublishAttemptStatus
+from runway.domain.enums import ProposalStatus, PublishAttemptStatus
 from runway.intelligence.profile import StyleProfileService
 from runway.proposals.service import ProposalService
 from runway.publishing.base import PreparedPost, PublisherSessionStatus
@@ -353,6 +353,127 @@ def _queue_coordinator_in_independent_process(
         results.put(
             {
                 "worker": worker_index,
+                "error": type(exc).__name__,
+                "message": str(exc),
+                "traceback": traceback.format_exc(),
+            }
+        )
+
+
+def _browser_operation_in_independent_process(
+    data_dir: str,
+    operation: str,
+    proposal_id: int,
+    lease_attempted: Any,
+    browser_entered: Any,
+    results: Any,
+) -> None:
+    """Run one public read-only browser entry point in a fresh process.
+
+    The acquisition witness proves whether the operation even reaches the database
+    serialization guard; the adapter witness proves whether Chromium work begins
+    while the parent process still owns that guard.
+    """
+
+    class CrossProcessAdapter(FakeYouTubeAdapter):
+        def __init__(self) -> None:
+            super().__init__()
+            self.database: Database | None = None
+            self.lease_states: list[dict[str, object]] = []
+
+        def record_browser_lease(self) -> None:
+            assert self.database is not None
+            with self.database.session() as session:
+                lease = session.get(
+                    PublisherBrowserLease,
+                    YouTubeBrowserPublisher.publisher_name,
+                )
+            self.lease_states.append(
+                {
+                    "present": lease is not None,
+                    "attempt_id": lease.attempt_id if lease is not None else None,
+                    "owner_token_present": lease is not None and bool(lease.owner_token),
+                }
+            )
+
+        async def validate_session(self) -> PublisherSessionStatus:
+            self.record_browser_lease()
+            browser_entered.set()
+            return await super().validate_session()
+
+        async def validate_channel_access(
+            self,
+            channel_url: str,
+        ) -> PublisherSessionStatus:
+            self.record_browser_lease()
+            browser_entered.set()
+            return await super().validate_channel_access(channel_url)
+
+        async def verify(self, post: PreparedPost) -> BrowserScheduleReceipt:
+            self.record_browser_lease()
+            browser_entered.set()
+            return await super().verify(post)
+
+    try:
+        original_acquire = YouTubeBrowserPublisher._acquire_browser_publishing_lease_async
+
+        async def witnessed_acquire(
+            publisher: YouTubeBrowserPublisher,
+            attempt_id: int | None = None,
+        ) -> BrowserPublishingLease:
+            lease_attempted.set()
+            return await original_acquire(publisher, attempt_id)
+
+        YouTubeBrowserPublisher._acquire_browser_publishing_lease_async = witnessed_acquire  # type: ignore[method-assign]
+        youtube_module.PUBLISHER_BROWSER_LEASE_RETRY_SECONDS = 0.01
+        process_settings = _authorized_settings(
+            Settings(
+                data_dir=Path(data_dir),
+                discovery_secondary_topics="",
+            )
+        )
+        process_database = Database(process_settings)
+        try:
+            adapter = CrossProcessAdapter()
+            adapter.database = process_database
+            publisher = YouTubeBrowserPublisher(
+                process_database,
+                process_settings,
+                adapter,
+            )
+
+            async def run_operation() -> str:
+                if operation == "validate_session":
+                    status = await publisher.validate_session()
+                    return f"valid={status.valid}"
+                if operation == "validate_channel_access":
+                    status = await publisher.validate_channel_access(
+                        process_settings.publisher_channel_url
+                    )
+                    return f"valid={status.valid}"
+                if operation == "prepare_attempt":
+                    preparation = await publisher.prepare_attempt(proposal_id)
+                    return preparation.status
+                if operation == "verify_scheduled_post":
+                    verification = await publisher.verify_scheduled_post(proposal_id)
+                    return verification.status
+                raise AssertionError(f"unknown browser operation fixture: {operation}")
+
+            outcome = asyncio.run(run_operation())
+            results.put(
+                {
+                    "operation": operation,
+                    "result": outcome,
+                    "browser_entered": browser_entered.is_set(),
+                    "lease_states": adapter.lease_states,
+                }
+            )
+        finally:
+            process_database.engine.dispose()
+    except BaseException as exc:  # multiprocessing assertions need the remote failure detail
+        results.put(
+            {
+                "operation": operation,
                 "error": type(exc).__name__,
                 "message": str(exc),
                 "traceback": traceback.format_exc(),
@@ -1504,6 +1625,103 @@ async def test_independent_queue_workers_serialize_distinct_browser_attempts(
         assert outcome["terminal_statuses"] == ["verified", "verified"]
 
 
+@pytest.mark.parametrize(
+    "operation",
+    [
+        "validate_session",
+        "validate_channel_access",
+        "prepare_attempt",
+        "verify_scheduled_post",
+    ],
+)
+@pytest.mark.asyncio
+async def test_independent_validation_and_verification_wait_for_browser_lease(
+    database: Database,
+    settings: Settings,
+    operation: str,
+) -> None:
+    first_id, target_proposal_id = await _scheduled_proposal_pair(database, settings)
+    enabled_settings = _authorized_settings(settings)
+    lease_owner = YouTubeBrowserPublisher(
+        database,
+        enabled_settings,
+        FakeYouTubeAdapter(),
+    )
+    queued = lease_owner.queue_attempt(first_id)
+    owner_lease = lease_owner._acquire_browser_publishing_lease(int(queued["id"]))
+    if operation == "verify_scheduled_post":
+        with database.session() as session:
+            proposal = session.get(Proposal, target_proposal_id)
+            assert proposal is not None
+            proposal.status = ProposalStatus.EXTERNALLY_SCHEDULED.value
+
+    context = multiprocessing.get_context("spawn")
+    lease_attempted = context.Event()
+    browser_entered = context.Event()
+    results = context.Queue()
+    process = context.Process(
+        target=_browser_operation_in_independent_process,
+        args=(
+            str(settings.resolved_data_dir),
+            operation,
+            target_proposal_id,
+            lease_attempted,
+            browser_entered,
+            results,
+        ),
+        daemon=True,
+    )
+    process.start()
+    try:
+        reached_lease = await asyncio.to_thread(lease_attempted.wait, 10)
+        assert reached_lease, (
+            f"{operation} never reached the database browser lease; "
+            f"browser entered={browser_entered.is_set()}"
+        )
+        await asyncio.sleep(0.2)
+        assert not browser_entered.is_set()
+    finally:
+        owner_lease.release()
+
+    await asyncio.to_thread(process.join, 15)
+    if process.is_alive():
+        process.terminate()
+        process.join(5)
+        pytest.fail(f"independent {operation} process did not finish")
+    outcome = results.get(timeout=2)
+    assert "error" not in outcome, outcome
+    assert outcome["browser_entered"] is True
+    assert outcome["lease_states"]
+    assert all(state["present"] for state in outcome["lease_states"])
+    assert all(state["attempt_id"] is None for state in outcome["lease_states"])
+    assert all(state["owner_token_present"] for state in outcome["lease_states"])
+    assert browser_entered.is_set()
+    with database.session() as session:
+        assert session.get(PublisherBrowserLease, YouTubeBrowserPublisher.publisher_name) is None
+
+
+@pytest.mark.asyncio
+async def test_validation_failure_releases_attemptless_browser_lease(
+    database: Database,
+    settings: Settings,
+) -> None:
+    class FailingAdapter(FakeYouTubeAdapter):
+        async def validate_session(self) -> PublisherSessionStatus:
+            raise RuntimeError("fixture browser validation crashed")
+
+    publisher = YouTubeBrowserPublisher(
+        database,
+        _authorized_settings(settings),
+        FailingAdapter(),
+    )
+
+    with pytest.raises(RuntimeError, match="fixture browser validation crashed"):
+        await publisher.validate_session()
+
+    with database.session() as session:
+        assert session.get(PublisherBrowserLease, YouTubeBrowserPublisher.publisher_name) is None
+
+
 @pytest.mark.asyncio
 async def test_active_browser_lease_is_exclusive_until_owner_releases(
     database: Database,
@@ -1967,6 +2185,57 @@ async def test_cancelled_queue_preflight_validation_drains_thread_before_lease_r
             return session.get(PublisherBrowserLease, publisher.publisher_name) is None
 
     await _wait_until(lease_absent)
+
+
+@pytest.mark.asyncio
+async def test_cancelled_manual_validation_keeps_attemptless_lease_until_thread_complete(
+    database: Database,
+    settings: Settings,
+) -> None:
+    validation_started = threading.Event()
+    release_validation = threading.Event()
+
+    class ThreadedValidationAdapter(FakeYouTubeAdapter):
+        async def validate_session(self) -> PublisherSessionStatus:
+            return await asyncio.to_thread(self._validate_in_thread)
+
+        def _validate_in_thread(self) -> PublisherSessionStatus:
+            validation_started.set()
+            release_validation.wait(timeout=10)
+            self.validate_calls += 1
+            return PublisherSessionStatus(
+                valid=True,
+                publisher="fixture",
+                detail="Fixture session valid.",
+                checks={"configured channel URL": True},
+            )
+
+    adapter = ThreadedValidationAdapter()
+    publisher = YouTubeBrowserPublisher(database, _authorized_settings(settings), adapter)
+    validate_task = asyncio.create_task(publisher.validate_session())
+    try:
+        assert await asyncio.to_thread(validation_started.wait, 2)
+        validate_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(validate_task, timeout=1)
+        with database.session() as session:
+            lease = session.get(PublisherBrowserLease, publisher.publisher_name)
+            assert lease is not None
+            assert lease.attempt_id is None
+
+        release_validation.set()
+
+        def lease_absent() -> bool:
+            with database.session() as session:
+                return session.get(PublisherBrowserLease, publisher.publisher_name) is None
+
+        await _wait_until(lease_absent)
+    finally:
+        release_validation.set()
+        if not validate_task.done():
+            validate_task.cancel()
+
+    assert adapter.validate_calls == 1
 
 
 @pytest.mark.asyncio
