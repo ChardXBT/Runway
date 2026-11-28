@@ -5,6 +5,7 @@ from typing import Any
 from fastapi import APIRouter, Header, HTTPException, Query
 from pydantic import BaseModel, Field
 
+from runway.api.pagination import SQLiteNonNegativeInt64Query
 from runway.capture.schemas import BrowserDomSnapshot
 from runway.capture.service import CaptureService
 from runway.catalog.service import CatalogService
@@ -82,7 +83,7 @@ def build_catalog_router(database: Database, settings: Settings) -> APIRouter:
     @router.get("/catalog")
     def catalog_list(
         limit: int = Query(default=50, ge=1, le=500),
-        offset: int = Query(default=0, ge=0),
+        offset: SQLiteNonNegativeInt64Query = 0,
         search: str | None = None,
         post_type: str | None = None,
         training_eligible: bool | None = None,
