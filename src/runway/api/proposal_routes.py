@@ -7,6 +7,7 @@ from typing import Any, Literal, cast
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field, model_validator
 
+from runway.api.pagination import SQLiteNonNegativeInt64Query
 from runway.audit.service import AuditService
 from runway.config import Settings
 from runway.db.base import Database
@@ -652,7 +653,7 @@ def build_proposal_router(database: Database, settings: Settings) -> APIRouter:
             "all", "decisions", "publishing", "intelligence", "data", "settings", "other"
         ] = "all",
         limit: int = Query(default=200, ge=1, le=1000),
-        offset: int = Query(default=0, ge=0),
+        offset: SQLiteNonNegativeInt64Query = 0,
     ) -> list[dict[str, object]]:
         return AuditService(database).list_events(
             event_type=event_type,
