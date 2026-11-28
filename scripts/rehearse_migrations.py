@@ -88,16 +88,24 @@ def database_stats(path: Path) -> dict[str, Any]:
             }
         row_hashes = {}
         for table in tables:
-            canonical_rows = sorted(
-                repr(row) for row in connection.execute(f"SELECT * FROM {_quote(table)}")
-            )
-            row_hashes[table] = hashlib.sha256("\n".join(canonical_rows).encode()).hexdigest()
+            column_names = [column[1] for column in schema[table]["columns"]]
+            order_by = ", ".join(_quote(column) for column in column_names)
+            digest = hashlib.sha256()
+            for row in connection.execute(f"SELECT * FROM {_quote(table)} ORDER BY {order_by}"):
+                digest.update(repr(row).encode())
+                digest.update(b"\n")
+            row_hashes[table] = digest.hexdigest()
         revision = None
         if "alembic_version" in tables:
             row = connection.execute("SELECT version_num FROM alembic_version").fetchone()
             revision = row[0] if row else None
         integrity = connection.execute("PRAGMA integrity_check").fetchone()[0]
-        foreign_key_rows = [tuple(row) for row in connection.execute("PRAGMA foreign_key_check")]
+        foreign_key_violation_count = 0
+        foreign_key_violations_preview = []
+        for row in connection.execute("PRAGMA foreign_key_check"):
+            foreign_key_violation_count += 1
+            if len(foreign_key_violations_preview) < 20:
+                foreign_key_violations_preview.append(tuple(row))
         return {
             "path": str(path),
             "revision": revision,
@@ -108,8 +116,8 @@ def database_stats(path: Path) -> dict[str, Any]:
             "row_total": sum(counts.values()),
             "row_hashes": row_hashes,
             "integrity_check": integrity,
-            "foreign_key_violation_count": len(foreign_key_rows),
-            "foreign_key_violations_preview": foreign_key_rows[:20],
+            "foreign_key_violation_count": foreign_key_violation_count,
+            "foreign_key_violations_preview": foreign_key_violations_preview,
         }
     finally:
         connection.close()
