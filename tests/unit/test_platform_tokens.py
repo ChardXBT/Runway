@@ -167,8 +167,11 @@ def test_store_quarantines_tampered_blob_and_writes_healthy_replacement(tmp_path
     assert (quarantined[0] / "platform-tokens.json").read_bytes() == tampered_blob
     assert (quarantined[0] / "token.key").read_bytes() == original_key
     if os.name == "posix":
+        assert (secrets_dir / "quarantine").stat().st_mode & 0o777 == 0o700
         assert quarantined[0].stat().st_mode & 0o777 == 0o700
+        assert (quarantined[0] / "platform-tokens.json").stat().st_mode & 0o777 == 0o600
         assert (quarantined[0] / "token.key").stat().st_mode & 0o777 == 0o600
+        assert (quarantined[0] / "recovery.json").stat().st_mode & 0o777 == 0o600
     manifest = (quarantined[0] / "recovery.json").read_text(encoding="utf-8")
     assert "unreadable" in manifest
     assert "replacement-access" not in manifest
@@ -224,6 +227,56 @@ def test_store_quarantines_blob_and_wrong_key_together(tmp_path: Path) -> None:
     replacement = store.load(replacement_ref)
     assert replacement is not None
     assert replacement.access_token == "replacement-after-wrong-key"
+
+
+def test_store_quarantines_blob_and_malformed_key_together(tmp_path: Path) -> None:
+    secrets_dir = tmp_path / "secrets"
+    store = TokenStore(secrets_dir)
+    original_ref = store.new_token_ref()
+    store.store(original_ref, _token())
+    original_blob = store.store_path.read_bytes()
+    malformed_key = b"not-a-valid-fernet-key\n"
+    store.key_path.write_bytes(malformed_key)
+
+    with pytest.raises(TokenStoreError) as excinfo:
+        store.load(original_ref)
+    rendered = "".join(traceback.format_exception(excinfo.value))
+    assert malformed_key.decode("ascii").strip() not in rendered
+
+    replacement_ref = store.new_token_ref()
+    store.store(replacement_ref, TokenSet(access_token="replacement-after-malformed-key"))
+
+    quarantined = _quarantine_dirs(secrets_dir)
+    assert len(quarantined) == 1
+    assert (quarantined[0] / "platform-tokens.json").read_bytes() == original_blob
+    assert (quarantined[0] / "token.key").read_bytes() == malformed_key
+    assert malformed_key.decode("ascii").strip() not in (
+        quarantined[0] / "recovery.json"
+    ).read_text(encoding="utf-8")
+    replacement = store.load(replacement_ref)
+    assert replacement is not None
+    assert replacement.access_token == "replacement-after-malformed-key"
+
+
+def test_store_recovers_from_malformed_key_when_ciphertext_is_already_gone(
+    tmp_path: Path,
+) -> None:
+    secrets_dir = tmp_path / "secrets"
+    secrets_dir.mkdir(parents=True)
+    malformed_key = b"not-a-valid-fernet-key\n"
+    (secrets_dir / "token.key").write_bytes(malformed_key)
+    store = TokenStore(secrets_dir)
+
+    replacement_ref = store.new_token_ref()
+    store.store(replacement_ref, TokenSet(access_token="replacement-after-key-cleanup"))
+
+    quarantined = _quarantine_dirs(secrets_dir)
+    assert len(quarantined) == 1
+    assert not (quarantined[0] / "platform-tokens.json").exists()
+    assert (quarantined[0] / "token.key").read_bytes() == malformed_key
+    replacement = store.load(replacement_ref)
+    assert replacement is not None
+    assert replacement.access_token == "replacement-after-key-cleanup"
 
 
 def test_explicit_quarantine_reports_recovery_before_replacement_write(tmp_path: Path) -> None:

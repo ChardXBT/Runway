@@ -354,10 +354,6 @@ def test_reconnect_after_reconciliation_quarantines_unreadable_store_and_recover
             assert account is not None
             account_id = account.id
             original_token_ref = str(account.token_ref)
-            # PR #60's reconciliation state: the account is honestly marked for
-            # reauthorization before the user starts reconnect.
-            account.status = "needs_reauth"
-            account.last_error = "stored OAuth token is missing or unreadable; reconnect"
 
         secrets_dir = settings.resolved_data_dir / "secrets"
         store = TokenStore(secrets_dir)
@@ -376,6 +372,15 @@ def test_reconnect_after_reconciliation_quarantines_unreadable_store_and_recover
         else:
             expected_key = Fernet.generate_key() + b"\n"
             store.key_path.write_bytes(expected_key)
+
+        reconciled_response = web.get("/api/platforms/accounts")
+        assert reconciled_response.status_code == 200
+        reconciled_account = reconciled_response.json()[0]
+        assert reconciled_account["status"] == "needs_reauth"
+        assert "reconnect" in reconciled_account["last_error"]
+        # Reconciliation is honest but does not discard the encrypted material:
+        # the actual reconnect write is what performs disaster recovery.
+        assert _quarantine_dirs(secrets_dir) == []
 
         reconnect = web.post(f"/api/platforms/accounts/{account_id}/reconnect")
         assert reconnect.status_code == 200

@@ -134,21 +134,30 @@ class TokenStore:
     def _fernet(self) -> Fernet:
         try:
             return Fernet(self._load_key())
-        except ValueError as exc:
-            raise TokenStoreError("platform token key file is malformed") from exc
+        except ValueError:
+            raise TokenStoreError("platform token key file is malformed") from None
 
     def _unreadable_reason(self) -> str | None:
-        """Classify unreadable encrypted-store material without exposing its contents."""
+        """Classify unusable encrypted-store material without exposing its contents."""
+        key = self.key_path.read_bytes().strip() if self.key_path.is_file() else b""
         if not self.store_path.is_file():
+            if key:
+                try:
+                    Fernet(key)
+                except ValueError:
+                    return "malformed token key without an encrypted token store"
             return None
         blob = self.store_path.read_bytes().strip()
         if not blob:
             return "unreadable empty encrypted token store"
-        key = self.key_path.read_bytes().strip() if self.key_path.is_file() else b""
         if not key:
             return "unreadable encrypted token store with a missing key"
         try:
-            self._read_store(self._fernet())
+            fernet = Fernet(key)
+        except ValueError:
+            return "unreadable encrypted token store with a malformed key"
+        try:
+            self._read_store(fernet)
         except TokenStoreError:
             return "unreadable encrypted token store"
         return None
