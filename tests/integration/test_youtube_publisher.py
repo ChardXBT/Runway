@@ -1827,9 +1827,8 @@ async def test_cancelled_browser_schedule_cannot_overlap_the_next_lease(
     second_task: asyncio.Task[Any] | None = None
     try:
         assert await asyncio.to_thread(first_started.wait, 2)
-        first_task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await asyncio.wait_for(first_task, timeout=1)
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(first_task, timeout=0.1)
         with database.session() as session:
             assert (
                 session.get(PublisherBrowserLease, YouTubeBrowserPublisher.publisher_name)

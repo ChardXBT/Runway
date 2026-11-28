@@ -175,6 +175,9 @@ class _BrowserLeaseHolder:
     def __init__(self, lease: BrowserPublishingLease) -> None:
         self._lease: BrowserPublishingLease | None = lease
 
+    def peek(self) -> BrowserPublishingLease | None:
+        return self._lease
+
     def detach(self) -> BrowserPublishingLease | None:
         lease = self._lease
         self._lease = None
@@ -254,13 +257,14 @@ async def _browser_operation_outcome(
         return True, cast(T | None, result), error, False
 
     if lease_holder is not None and settle_detached is not None:
-        lease = lease_holder.detach()
+        lease = lease_holder.peek()
         if lease is not None:
 
             def settle(result: Any | None, error: BaseException | None) -> None:
                 settle_detached(cast(T | None, result), error)
 
             _track_detached_browser_operation(task, lease, settle)
+            lease_holder.detach()
             return True, None, None, True
 
     await _drain_asyncio_task(task)
