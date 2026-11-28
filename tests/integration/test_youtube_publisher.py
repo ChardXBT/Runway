@@ -1706,42 +1706,61 @@ async def test_corrupt_browser_lease_does_not_block_crash_recovery(
 async def test_live_browser_lease_keeps_slow_submission_out_of_crash_recovery(
     database: Database,
     settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    ttl_seconds = 0.5
+    monkeypatch.setattr(
+        "runway.publishing.youtube.PUBLISHER_BROWSER_LEASE_TTL_SECONDS",
+        ttl_seconds,
+    )
+    monkeypatch.setattr(
+        "runway.publishing.youtube.PUBLISHER_BROWSER_LEASE_HEARTBEAT_SECONDS",
+        0.05,
+    )
     proposal_id = await _scheduled_proposal(database, settings)
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    class SlowAdapter(FakeYouTubeAdapter):
+        async def schedule(self, post: PreparedPost) -> BrowserScheduleReceipt:
+            entered.set()
+            await release.wait()
+            return await super().schedule(post)
+
     publisher = YouTubeBrowserPublisher(
         database,
         _authorized_settings(settings),
-        FakeYouTubeAdapter(),
+        SlowAdapter(),
     )
     queued = publisher.queue_attempt(proposal_id)
     attempt_id = int(queued["id"])
-    _simulate_crash_mid_submit(database, attempt_id, proposal_id)
-    now = datetime.now(UTC)
-    with database.session() as session:
-        session.add(
-            PublisherBrowserLease(
-                publisher=publisher.publisher_name,
-                owner_token="live-owner",
-                attempt_id=attempt_id,
-                acquired_at=now - timedelta(minutes=20),
-                heartbeat_at=now,
-                expires_at_epoch=time.time() + 60,
-            )
-        )
-
-    other_database = Database(settings)
+    process_task = asyncio.create_task(publisher.process_queued_attempt(attempt_id))
     try:
-        other = YouTubeBrowserPublisher(
-            other_database,
-            _authorized_settings(settings),
-            FakeYouTubeAdapter(),
-        )
+        await asyncio.wait_for(entered.wait(), timeout=2)
+        entered_at = time.time()
+        await asyncio.sleep(ttl_seconds + 0.12)
+        assert time.time() > entered_at + ttl_seconds
         with database.session() as session:
-            assert other.recover_interrupted_attempts(session) == 0
-    finally:
-        other_database.engine.dispose()
+            lease = session.get(PublisherBrowserLease, publisher.publisher_name)
+            assert lease is not None
+            assert float(lease.expires_at_epoch) > time.time()
 
-    assert publisher.attempt_status(attempt_id)["status"] == "submitting"
+        other_database = Database(settings)
+        try:
+            other = YouTubeBrowserPublisher(
+                other_database,
+                _authorized_settings(settings),
+                FakeYouTubeAdapter(),
+            )
+            with other_database.session() as session:
+                assert other.recover_interrupted_attempts(session) == 0
+        finally:
+            other_database.engine.dispose()
+
+        assert publisher.attempt_status(attempt_id)["status"] == "submitting"
+    finally:
+        release.set()
+    await asyncio.wait_for(process_task, timeout=2)
 
 
 @pytest.mark.asyncio
