@@ -2285,6 +2285,157 @@ async def test_queued_preflight_failure_cannot_overwrite_committed_queue_claim(
 
 
 @pytest.mark.asyncio
+async def test_queue_claim_cannot_overwrite_committed_preflight_failure(
+    database: Database,
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    proposal_id = await _scheduled_proposal(database, settings)
+    adapter = FakeYouTubeAdapter()
+    publisher = YouTubeBrowserPublisher(
+        database,
+        _authorized_settings(settings),
+        adapter,
+    )
+    queued = publisher.queue_attempt(proposal_id)
+    attempt_id = int(queued["id"])
+
+    def block() -> None:
+        other_database, other = _independent_publisher(settings)
+        try:
+            other._record_preflight_failure(attempt_id, "fixture session invalid")
+        finally:
+            other_database.engine.dispose()
+
+    race = _FirstAttemptWriteRace(monkeypatch, attempt_id, block)
+    race.arm()
+    try:
+        with pytest.raises(StalePublishAttempt, match="superseded before submission"):
+            await publisher.process_queued_attempt(attempt_id)
+    finally:
+        race.disarm()
+
+    assert race.fired
+    status = publisher.attempt_status(attempt_id)
+    assert status["status"] == "blocked_session"
+    assert status["submitted_at"] is None
+    assert status["completed_at"] is not None
+    assert "fixture session invalid" in str(status["error_summary"])
+    assert adapter.schedule_calls == []
+    with database.session() as session:
+        attempt = session.get(PublishAttempt, attempt_id)
+        assert attempt is not None
+        assert attempt.error_summary == "fixture session invalid"
+        started = session.scalars(
+            select(AuditEvent).where(AuditEvent.event_type == "youtube_submission_started")
+        ).all()
+        blocked = session.scalars(
+            select(AuditEvent).where(AuditEvent.event_type == "youtube_queue_blocked")
+        ).all()
+    assert started == []
+    assert len(blocked) == 1
+
+
+@pytest.mark.asyncio
+async def test_preflight_failure_cannot_overwrite_committed_supersession(
+    database: Database,
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    proposal_id = await _scheduled_proposal(database, settings)
+    adapter = FakeYouTubeAdapter()
+    adapter.session_valid = False
+    adapter.session_detail = "fixture session invalid"
+    publisher = YouTubeBrowserPublisher(
+        database,
+        _authorized_settings(settings),
+        adapter,
+    )
+    queued = publisher.queue_attempt(proposal_id)
+    attempt_id = int(queued["id"])
+
+    def supersede() -> None:
+        other_database, _other = _independent_publisher(settings)
+        try:
+            with other_database.session() as session:
+                invalidated = YouTubeBrowserPublisher._invalidate_active_attempts(
+                    session,
+                    proposal_id,
+                    datetime.now(UTC),
+                )
+                assert invalidated == 1
+        finally:
+            other_database.engine.dispose()
+
+    race = _FirstAttemptWriteRace(monkeypatch, attempt_id, supersede)
+    race.arm()
+    try:
+        with pytest.raises(StalePublishAttempt, match="claimed before preflight failed"):
+            await publisher.process_queued_attempt(attempt_id)
+    finally:
+        race.disarm()
+
+    assert race.fired
+    status = publisher.attempt_status(attempt_id)
+    assert status["status"] == "superseded"
+    assert status["error_summary"] == "Superseded by a confirmed Lineup change."
+    assert adapter.schedule_calls == []
+    with database.session() as session:
+        blocked = session.scalars(
+            select(AuditEvent).where(AuditEvent.event_type == "youtube_queue_blocked")
+        ).all()
+    assert blocked == []
+
+
+@pytest.mark.asyncio
+async def test_supersession_cannot_overwrite_committed_preflight_failure(
+    database: Database,
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    proposal_id = await _scheduled_proposal(database, settings)
+    publisher = YouTubeBrowserPublisher(
+        database,
+        _authorized_settings(settings),
+        FakeYouTubeAdapter(),
+    )
+    queued = publisher.queue_attempt(proposal_id)
+    attempt_id = int(queued["id"])
+
+    def block() -> None:
+        other_database, other = _independent_publisher(settings)
+        try:
+            other._record_preflight_failure(attempt_id, "fixture session invalid")
+        finally:
+            other_database.engine.dispose()
+
+    race = _FirstAttemptWriteRace(monkeypatch, attempt_id, block)
+    race.arm()
+    try:
+        with (
+            pytest.raises(StalePublishAttempt, match="changed before it could be superseded"),
+            database.session() as session,
+        ):
+            YouTubeBrowserPublisher._invalidate_active_attempts(
+                session,
+                proposal_id,
+                datetime.now(UTC),
+            )
+    finally:
+        race.disarm()
+
+    assert race.fired
+    status = publisher.attempt_status(attempt_id)
+    assert status["status"] == "blocked_session"
+    assert status["error_summary"] == "fixture session invalid"
+    with database.session() as session:
+        blocked = session.scalars(
+            select(AuditEvent).where(AuditEvent.event_type == "youtube_queue_blocked")
+        ).all()
+    assert len(blocked) == 1
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("settlement", ["receipt", "failure"])
 async def test_interrupted_recovery_cannot_overwrite_committed_settlement(
     database: Database,
