@@ -1204,6 +1204,9 @@ class YouTubeBrowserPublisher:
         one owner can believe it holds the browser at a time.
         """
         owner_token = secrets.token_urlsafe(48)
+        with self.database.session() as session:
+            if session.get(PublishAttempt, attempt_id) is None:
+                raise LookupError(f"publish attempt {attempt_id} not found")
         while True:
             try:
                 with self.database.session() as session:
@@ -1226,7 +1229,12 @@ class YouTubeBrowserPublisher:
                     )
                     session.flush()
                 break
-            except IntegrityError:
+            except IntegrityError as exc:
+                if (
+                    "unique constraint failed: publisher_browser_leases.publisher"
+                    not in str(exc).lower()
+                ):
+                    raise
                 time.sleep(PUBLISHER_BROWSER_LEASE_RETRY_SECONDS)
             except OperationalError as exc:
                 if "locked" not in str(exc).lower():
