@@ -663,6 +663,43 @@ def test_crash_after_each_ordered_quarantine_operation_retries_without_duplicate
         assert not store.key_path.exists()
 
 
+@pytest.mark.skipif(not Path("/proc/self/fd").is_dir(), reason="requires procfs fd targets")
+def test_quarantine_manifest_is_fsynced_before_active_material_is_removed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    secrets_dir = tmp_path / "secrets"
+    store = TokenStore(secrets_dir)
+    store.store(store.new_token_ref(), _token())
+    _tamper_store_blob(store)
+    original_fsync = os.fsync
+    original_unlink = os.unlink
+    manifest_fsynced = False
+
+    def track_fsync(fd: int) -> None:
+        nonlocal manifest_fsynced
+        try:
+            target = os.readlink(f"/proc/self/fd/{fd}")
+        except OSError:
+            target = ""
+        if target.endswith("/.recovery.json.tmp"):
+            manifest_fsynced = True
+        original_fsync(fd)
+
+    def check_unlink(path: str | os.PathLike[str]) -> None:
+        if Path(path) in {store.key_path, store.store_path}:
+            assert manifest_fsynced
+        original_unlink(path)
+
+    monkeypatch.setattr(os, "fsync", track_fsync)
+    monkeypatch.setattr(os, "unlink", check_unlink)
+
+    recovery = store.quarantine_unreadable()
+
+    assert recovery is not None
+    assert manifest_fsynced
+
+
 def test_interrupted_quarantine_copy_write_keeps_active_material_and_retries(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
