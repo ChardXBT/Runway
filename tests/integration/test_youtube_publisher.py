@@ -1503,6 +1503,34 @@ async def test_live_browser_lease_keeps_slow_submission_out_of_crash_recovery(
 
 
 @pytest.mark.asyncio
+async def test_waiting_queued_worker_stays_paused_behind_blocked_session(
+    database: Database,
+    settings: Settings,
+) -> None:
+    first_id, second_id = await _scheduled_proposal_pair(database, settings)
+    adapter = FakeYouTubeAdapter()
+    publisher = YouTubeBrowserPublisher(
+        database,
+        _authorized_settings(settings),
+        adapter,
+    )
+    attempts = publisher.queue_attempts([first_id, second_id])
+    first_attempt_id = int(attempts[0]["id"])
+    second_attempt_id = int(attempts[1]["id"])
+    publisher._record_preflight_failure(first_attempt_id, "saved session is blocked")
+
+    with pytest.raises(ValueError, match="saved session is blocked"):
+        await publisher.process_queued_attempt(second_attempt_id)
+
+    assert adapter.validate_calls == 0
+    assert adapter.schedule_calls == []
+    assert publisher.attempt_status(first_attempt_id)["status"] == "blocked_session"
+    assert publisher.attempt_status(second_attempt_id)["status"] == "queued"
+    with database.session() as session:
+        assert session.get(PublisherBrowserLease, publisher.publisher_name) is None
+
+
+@pytest.mark.asyncio
 async def test_persisted_queue_starts_after_application_restart(
     database: Database,
     settings: Settings,

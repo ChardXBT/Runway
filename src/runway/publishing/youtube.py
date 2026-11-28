@@ -1839,6 +1839,31 @@ class YouTubeBrowserPublisher:
                 .limit(1)
             )
 
+    def blocked_session_pause_reason(self, session: Session) -> str | None:
+        blocked = next(
+            (
+                attempt
+                for attempt in session.scalars(
+                    select(PublishAttempt)
+                    .join(Proposal, Proposal.id == PublishAttempt.proposal_id)
+                    .where(
+                        PublishAttempt.publisher == self.publisher_name,
+                        PublishAttempt.status == PublishAttemptStatus.BLOCKED_SESSION.value,
+                        Proposal.status == ProposalStatus.INTERNALLY_SCHEDULED.value,
+                    )
+                    .order_by(PublishAttempt.id.desc())
+                ).all()
+                if attempt_status_of(attempt) is PublishAttemptStatus.BLOCKED_SESSION
+            ),
+            None,
+        )
+        if blocked is None:
+            return None
+        return (
+            blocked.error_summary
+            or "The publisher session needs attention before scheduling can continue."
+        )
+
     def requeue_blocked_session_attempts(self) -> int:
         """Retry only attempts that stopped before the YouTube composer was touched."""
         self._require_enabled()
@@ -1997,6 +2022,9 @@ class YouTubeBrowserPublisher:
                     raise StalePublishAttempt(
                         f"publish attempt {attempt_id} was superseded before submission"
                     )
+                blocked_reason = self.blocked_session_pause_reason(session)
+                if blocked_reason is not None:
+                    raise ValueError(blocked_reason)
             try:
                 session_status = await self._validated_adapter_session(source="queue_preflight")
             except Exception as exc:
