@@ -20,7 +20,7 @@ from zoneinfo import ZoneInfo
 
 from PIL import Image
 from pydantic import BaseModel, Field
-from sqlalchemy import desc, select, update
+from sqlalchemy import desc, func, select, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -1665,6 +1665,180 @@ class YouTubeBrowserPublisher:
     def _refresh_attempt(session: Session, attempt: PublishAttempt) -> None:
         session.refresh(attempt)
 
+    @staticmethod
+    def _proposal_evidence_assignments(
+        receipt: BrowserScheduleReceipt,
+        *,
+        verified: bool,
+        now: datetime,
+    ) -> dict[str, Any]:
+        """Evidence a submission outcome may add without replacing committed evidence."""
+        assignments: dict[str, Any] = {}
+        if receipt.external_id:
+            assignments["external_post_id"] = func.coalesce(
+                Proposal.external_post_id,
+                receipt.external_id,
+            )
+        if receipt.external_url:
+            assignments["external_post_url"] = func.coalesce(
+                Proposal.external_post_url,
+                receipt.external_url,
+            )
+        if verified:
+            assignments["scheduled_verified_at"] = now
+        return assignments
+
+    @staticmethod
+    def _conditional_proposal_transition(
+        session: Session,
+        proposal_id: int,
+        expected: ProposalStatus,
+        new: ProposalStatus,
+        *,
+        values: dict[str, Any],
+    ) -> bool:
+        """Move a proposal only while its committed status still matches."""
+        require_transition(expected, new)
+        assignments = {"status": new.value, **values}
+        result = cast(
+            CursorResult[Any],
+            session.execute(
+                update(Proposal)
+                .where(
+                    Proposal.id == proposal_id,
+                    Proposal.status == expected.value,
+                )
+                .values(**assignments)
+                .execution_options(synchronize_session=False)
+            ),
+        )
+        return result.rowcount == 1
+
+    def _apply_submission_outcome_to_proposal(
+        self,
+        session: Session,
+        proposal_id: int,
+        receipt: BrowserScheduleReceipt,
+        *,
+        attempt_id: int | None,
+        now: datetime,
+        source: str,
+    ) -> tuple[str, str]:
+        """Apply a verified/unverified outcome without overwriting a newer state.
+
+        Proposal status writes are compare-and-set UPDATEs rather than writes of
+        an ORM object read before the external browser/verification wait. A
+        positive outcome may still complete the normal publish-unverified ->
+        externally-scheduled verification path, while a negative outcome never
+        regresses already confirmed external state. Conflicting or late evidence
+        is audited instead of being lost.
+        """
+        target = (
+            ProposalStatus.EXTERNALLY_SCHEDULED
+            if receipt.verified
+            else ProposalStatus.PUBLISH_UNVERIFIED
+        )
+        transition_sources = (
+            (
+                ProposalStatus.PUBLISHING,
+                ProposalStatus.PUBLISH_UNVERIFIED,
+            )
+            if receipt.verified
+            else (ProposalStatus.PUBLISHING,)
+        )
+        evidence_assignments = self._proposal_evidence_assignments(
+            receipt,
+            verified=receipt.verified,
+            now=now,
+        )
+        old_status: ProposalStatus | None = None
+        for expected in transition_sources:
+            if self._conditional_proposal_transition(
+                session,
+                proposal_id,
+                expected,
+                target,
+                values=evidence_assignments,
+            ):
+                old_status = expected
+                break
+
+        proposal = session.get(Proposal, proposal_id)
+        if proposal is None:
+            raise LookupError(f"proposal {proposal_id} not found")
+        resolution = "conflicting"
+        if old_status is not None:
+            session.refresh(proposal)
+            resolution = "transitioned"
+            session.add(
+                ProposalEvent(
+                    proposal_id=proposal.id,
+                    event_type=(
+                        "youtube_schedule_verified"
+                        if receipt.verified
+                        else "youtube_submission_unverified"
+                    ),
+                    old_value_json=json.dumps({"status": old_status.value}),
+                    new_value_json=json.dumps(
+                        {
+                            "status": target.value,
+                            "attempt_id": attempt_id,
+                            "external_id": receipt.external_id,
+                            "source": source,
+                        }
+                    ),
+                )
+            )
+        elif proposal.status == target.value:
+            resolution = "confirmed"
+            if evidence_assignments:
+                evidence_result = cast(
+                    CursorResult[Any],
+                    session.execute(
+                        update(Proposal)
+                        .where(
+                            Proposal.id == proposal_id,
+                            Proposal.status == target.value,
+                        )
+                        .values(**evidence_assignments)
+                        .execution_options(synchronize_session=False)
+                    ),
+                )
+                if evidence_result.rowcount == 1:
+                    session.refresh(proposal)
+                else:
+                    session.refresh(proposal)
+                    if proposal.status != target.value:
+                        resolution = "conflicting"
+
+        details: dict[str, object] = {
+            "attempt_id": attempt_id,
+            "source": source,
+            "resolution": resolution,
+            "verified": receipt.verified,
+            "external_id": receipt.external_id,
+            "external_url": receipt.external_url,
+            "screenshots": receipt.screenshot_paths,
+            "detail": receipt.detail[:2000],
+        }
+        if source == "verification":
+            details["recovery_check"] = True
+        if resolution == "conflicting":
+            details["committed_status"] = proposal.status
+            event_type = f"youtube_conflicting_{source}"
+        else:
+            event_type = (
+                "youtube_schedule_verified" if receipt.verified else "youtube_submission_unverified"
+            )
+        audit(
+            session,
+            event_type,
+            "proposal",
+            proposal.id,
+            details,
+        )
+        return proposal.status, resolution
+
     def _unsettled_attempts(self, session: Session, proposal_id: int) -> list[PublishAttempt]:
         return list(
             session.scalars(
@@ -2237,52 +2411,72 @@ class YouTubeBrowserPublisher:
         finally:
             self._confirm_lock.release()
 
+    def _record_verification_outcome(
+        self,
+        proposal_id: int,
+        receipt: BrowserScheduleReceipt,
+    ) -> str:
+        """Settle verification evidence and any still-in-flight attempt atomically."""
+        now = datetime.now(UTC)
+        with self.database.session() as session:
+            attempt_id = session.scalar(
+                select(PublishAttempt.id)
+                .where(
+                    PublishAttempt.proposal_id == proposal_id,
+                    PublishAttempt.publisher == self.publisher_name,
+                    PublishAttempt.status == PublishAttemptStatus.SUBMITTING.value,
+                    PublishAttempt.submitted_at.is_not(None),
+                    PublishAttempt.completed_at.is_(None),
+                )
+                .order_by(desc(PublishAttempt.id))
+                .limit(1)
+            )
+            if attempt_id is not None:
+                attempt_target = (
+                    PublishAttemptStatus.VERIFIED
+                    if receipt.verified
+                    else PublishAttemptStatus.SUBMITTED_UNVERIFIED
+                )
+                claimed = self._conditional_attempt_transition(
+                    session,
+                    attempt_id,
+                    PublishAttemptStatus.SUBMITTING,
+                    attempt_target,
+                    now=now,
+                    values={
+                        "external_id": receipt.external_id,
+                        "external_url": receipt.external_url,
+                        "screenshot_paths_json": json.dumps(receipt.screenshot_paths),
+                        "error_summary": None if receipt.verified else receipt.detail[:2000],
+                    },
+                )
+                if not claimed:
+                    attempt = session.get(PublishAttempt, attempt_id)
+                    if attempt is not None:
+                        self._record_late_outcome(
+                            session,
+                            attempt,
+                            attempt_status_of(attempt),
+                            kind="verification",
+                            detail=receipt.detail,
+                            receipt=receipt,
+                        )
+            final_status, _resolution = self._apply_submission_outcome_to_proposal(
+                session,
+                proposal_id,
+                receipt,
+                attempt_id=attempt_id,
+                now=now,
+                source="verification",
+            )
+        return final_status
+
     async def verify_scheduled_post(self, proposal_id: int) -> VerificationResult:
         validate_database_id(proposal_id, name="proposal_id")
         self._require_enabled()
         post = self._verification_post(proposal_id)
         receipt = await self.adapter.verify(post)
-        with self.database.session() as session:
-            proposal = session.get(Proposal, proposal_id)
-            if proposal is None:
-                raise LookupError(f"proposal {proposal_id} not found")
-            if receipt.verified:
-                if proposal.status in {
-                    ProposalStatus.PUBLISHING.value,
-                    ProposalStatus.PUBLISH_UNVERIFIED.value,
-                }:
-                    require_transition(
-                        proposal.status,
-                        ProposalStatus.EXTERNALLY_SCHEDULED,
-                    )
-                    proposal.status = ProposalStatus.EXTERNALLY_SCHEDULED.value
-                proposal.external_post_id = receipt.external_id or proposal.external_post_id
-                proposal.external_post_url = receipt.external_url or proposal.external_post_url
-                proposal.scheduled_verified_at = datetime.now(UTC)
-                audit(
-                    session,
-                    "youtube_schedule_verified",
-                    "proposal",
-                    proposal.id,
-                    {
-                        "external_id": proposal.external_post_id,
-                        "screenshots": receipt.screenshot_paths,
-                    },
-                )
-            elif proposal.status == ProposalStatus.PUBLISHING.value:
-                require_transition(
-                    proposal.status,
-                    ProposalStatus.PUBLISH_UNVERIFIED,
-                )
-                proposal.status = ProposalStatus.PUBLISH_UNVERIFIED.value
-                audit(
-                    session,
-                    "youtube_submission_unverified",
-                    "proposal",
-                    proposal.id,
-                    {"recovery_check": True},
-                )
-            final_status = proposal.status
+        final_status = self._record_verification_outcome(proposal_id, receipt)
         return VerificationResult(
             proposal_id=proposal_id,
             verified=receipt.verified,
@@ -2904,40 +3098,6 @@ class YouTubeBrowserPublisher:
     ) -> PublishResult:
         now = datetime.now(UTC)
         with self.database.session() as session:
-            attempt = session.get(PublishAttempt, attempt_id)
-            if attempt is None:
-                raise LookupError(f"publish attempt {attempt_id} not found")
-            proposal = session.get(Proposal, attempt.proposal_id)
-            if proposal is None:
-                raise LookupError(f"proposal {attempt.proposal_id} not found")
-            current = attempt_status_of(attempt)
-            if current is not PublishAttemptStatus.SUBMITTING:
-                # Another process (CLI vs app) settled this still-live
-                # submission first (interrupted-submission recovery). Its
-                # state stays as recorded; only the human verify path moves it
-                # forward. The receipt is kept as evidence instead of lost.
-                self._record_late_outcome(
-                    session,
-                    attempt,
-                    current,
-                    kind="receipt",
-                    detail=receipt.detail,
-                    receipt=receipt,
-                )
-                return PublishResult(
-                    proposal_id=proposal.id,
-                    status=proposal.status,
-                    external_id=receipt.external_id,
-                    detail=(
-                        f"publish attempt {attempt.id} was already {current.value} "
-                        f"when its receipt arrived; recorded for review: {receipt.detail}"
-                    ),
-                )
-            target = (
-                ProposalStatus.EXTERNALLY_SCHEDULED
-                if receipt.verified
-                else ProposalStatus.PUBLISH_UNVERIFIED
-            )
             attempt_target = (
                 PublishAttemptStatus.VERIFIED
                 if receipt.verified
@@ -2953,13 +3113,21 @@ class YouTubeBrowserPublisher:
                     "external_id": receipt.external_id,
                     "external_url": receipt.external_url,
                     "screenshot_paths_json": json.dumps(receipt.screenshot_paths),
-                    "error_summary": None if receipt.verified else receipt.detail,
+                    "error_summary": None if receipt.verified else receipt.detail[:2000],
                 },
             )
             if not claimed:
-                self._refresh_attempt(session, attempt)
-                session.refresh(proposal)
+                attempt = session.get(PublishAttempt, attempt_id)
+                if attempt is None:
+                    raise LookupError(f"publish attempt {attempt_id} not found")
+                proposal = session.get(Proposal, attempt.proposal_id)
+                if proposal is None:
+                    raise LookupError(f"proposal {attempt.proposal_id} not found")
                 current = attempt_status_of(attempt)
+                # Another process (CLI vs app, or human verification) settled
+                # this still-live submission first. Its committed state stays
+                # authoritative here; the receipt is kept as evidence instead of
+                # lost or written over that state.
                 self._record_late_outcome(
                     session,
                     attempt,
@@ -2977,53 +3145,30 @@ class YouTubeBrowserPublisher:
                         f"when its receipt arrived; recorded for review: {receipt.detail}"
                     ),
                 )
-            self._refresh_attempt(session, attempt)
-            require_transition(proposal.status, target)
-            old_status = proposal.status
-            proposal.status = target.value
-            proposal.external_post_id = receipt.external_id
-            proposal.external_post_url = receipt.external_url
-            if receipt.verified:
-                proposal.scheduled_verified_at = now
-            session.add(
-                ProposalEvent(
-                    proposal_id=proposal.id,
-                    event_type=(
-                        "youtube_schedule_verified"
-                        if receipt.verified
-                        else "youtube_submission_unverified"
-                    ),
-                    old_value_json=json.dumps({"status": old_status}),
-                    new_value_json=json.dumps(
-                        {
-                            "status": target.value,
-                            "attempt_id": attempt.id,
-                            "external_id": receipt.external_id,
-                        }
-                    ),
-                )
-            )
-            audit(
+
+            attempt = session.get(PublishAttempt, attempt_id)
+            if attempt is None:
+                raise LookupError(f"publish attempt {attempt_id} not found")
+            final_status, resolution = self._apply_submission_outcome_to_proposal(
                 session,
-                (
-                    "youtube_schedule_verified"
-                    if receipt.verified
-                    else "youtube_submission_unverified"
-                ),
-                "proposal",
-                proposal.id,
-                {
-                    "attempt_id": attempt.id,
-                    "external_id": receipt.external_id,
-                    "screenshots": receipt.screenshot_paths,
-                },
+                attempt.proposal_id,
+                receipt,
+                attempt_id=attempt.id,
+                now=now,
+                source="receipt",
             )
-            proposal_id = proposal.id
+            detail = receipt.detail
+            if resolution == "conflicting":
+                detail = (
+                    f"{receipt.detail} Committed proposal status {final_status} was "
+                    "preserved; the receipt was recorded as conflicting evidence."
+                )
+            proposal_id = attempt.proposal_id
         return PublishResult(
             proposal_id=proposal_id,
-            status=target.value,
+            status=final_status,
             external_id=receipt.external_id,
-            detail=receipt.detail,
+            detail=detail,
         )
 
     def _record_late_outcome(
@@ -3045,7 +3190,10 @@ class YouTubeBrowserPublisher:
         if receipt is None:
             outcome = "failure"
         else:
-            outcome = "verified receipt" if receipt.verified else "unverified receipt"
+            outcome_kind = "verification" if kind == "verification" else "receipt"
+            outcome = (
+                f"verified {outcome_kind}" if receipt.verified else f"unverified {outcome_kind}"
+            )
         logger.warning(
             "publish attempt %s was %s when its late %s arrived: %s",
             attempt.id,

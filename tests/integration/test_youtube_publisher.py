@@ -361,6 +361,107 @@ def _verified_race_receipt() -> BrowserScheduleReceipt:
     )
 
 
+class _FirstSettlementWriteRace:
+    """Commit a competitor exactly before the victim's first settlement write.
+
+    Before the fix verification reaches the database as an ORM ``Proposal`` flush;
+    after it, settlement starts with conditional ``PublishAttempt``/``Proposal``
+    UPDATE statements. Hooking both shapes preserves the same deterministic
+    interleaving across the implementation change.
+    """
+
+    def __init__(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        attempt_id: int,
+        proposal_id: int,
+        competitor: Any,
+    ) -> None:
+        self.fired = False
+        self._armed_value = False
+        original_execute = Session.execute
+        original_flush = Session.flush
+
+        def execute(session: Session, statement: Any, *args: Any, **kwargs: Any) -> Any:
+            if (
+                self._armed_value
+                and not self.fired
+                and isinstance(statement, Update)
+                and statement.table in (PublishAttempt.__table__, Proposal.__table__)
+            ):
+                self._compete(competitor)
+            return original_execute(session, statement, *args, **kwargs)
+
+        def flush(session: Session) -> None:
+            if (
+                self._armed_value
+                and not self.fired
+                and any(
+                    (isinstance(item, PublishAttempt) and item.id == attempt_id)
+                    or (isinstance(item, Proposal) and item.id == proposal_id)
+                    for item in session.dirty
+                )
+            ):
+                self._compete(competitor)
+            original_flush(session)
+
+        monkeypatch.setattr(Session, "execute", execute)
+        monkeypatch.setattr(Session, "flush", flush)
+
+    def arm(self) -> None:
+        self._armed_value = True
+
+    def disarm(self) -> None:
+        self._armed_value = False
+
+    def _compete(self, competitor: Any) -> None:
+        self.fired = True
+        self._armed_value = False
+        try:
+            competitor()
+        finally:
+            self._armed_value = True
+
+
+def _outcome_receipt(*, verified: bool, label: str) -> BrowserScheduleReceipt:
+    external_id = f"Ug{label}" if verified else None
+    return BrowserScheduleReceipt(
+        submitted=True,
+        verified=verified,
+        external_id=external_id,
+        external_url=f"https://www.youtube.com/post/{external_id}" if external_id else None,
+        screenshot_paths=[f"{label}.png"],
+        detail=f"{label} outcome {'verified' if verified else 'unverified'}.",
+    )
+
+
+class _VerifyDuringScheduleAdapter(FakeYouTubeAdapter):
+    """Run human verification from a second connection while submission is in flight."""
+
+    def __init__(self, settings: Settings, verification_receipt: BrowserScheduleReceipt) -> None:
+        super().__init__()
+        self.settings = settings
+        self.verification_receipt = verification_receipt
+        self.verification_status: str | None = None
+
+    async def schedule(self, post: PreparedPost) -> BrowserScheduleReceipt:
+        self.schedule_calls.append(post)
+        verification_adapter = FakeYouTubeAdapter()
+        verification_adapter.verify_receipt = self.verification_receipt
+        verification_database = Database(self.settings)
+        try:
+            verification_publisher = YouTubeBrowserPublisher(
+                verification_database,
+                self.settings,
+                verification_adapter,
+            )
+            verification = await verification_publisher.verify_scheduled_post(post.proposal_id)
+            self.verification_status = verification.status
+        finally:
+            verification_database.engine.dispose()
+        return self.schedule_receipt
+
+
 async def _scheduled_proposal(database: Database, settings: Settings) -> int:
     CaptureService(database, settings).run_fixture()
     await AnalysisService(database, settings).analyze_history()
@@ -2530,6 +2631,137 @@ async def test_settlement_cannot_overwrite_committed_interrupted_recovery(
             select(AuditEvent).where(AuditEvent.event_type == f"youtube_late_{settlement}")
         ).all()
     assert len(late) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("browser_verified", [True, False])
+@pytest.mark.parametrize("human_verified", [True, False])
+async def test_human_verification_winning_during_submission_settles_before_late_receipt(
+    database: Database,
+    settings: Settings,
+    human_verified: bool,
+    browser_verified: bool,
+) -> None:
+    proposal_id = await _scheduled_proposal(database, settings)
+    authorized = _authorized_settings(settings)
+    adapter = _VerifyDuringScheduleAdapter(
+        authorized,
+        _outcome_receipt(verified=human_verified, label="human"),
+    )
+    adapter.schedule_receipt = _outcome_receipt(verified=browser_verified, label="browser")
+    publisher = YouTubeBrowserPublisher(database, authorized, adapter)
+    queued = publisher.queue_attempt(proposal_id)
+
+    result = await publisher.process_queued_attempt(int(queued["id"]))
+
+    expected_status = "externally_scheduled" if human_verified else "publish_unverified"
+    expected_attempt = "verified" if human_verified else "submitted_unverified"
+    assert adapter.verification_status == expected_status
+    assert result.status == expected_status
+    assert "recorded for review" in result.detail
+    assert publisher.attempt_status(int(queued["id"]))["status"] == expected_attempt
+    with database.session() as session:
+        proposal = session.get(Proposal, proposal_id)
+        assert proposal is not None
+        assert proposal.status == expected_status
+        if human_verified:
+            assert proposal.external_post_id == "Ughuman"
+        else:
+            assert proposal.external_post_id is None
+        attempt = session.get(PublishAttempt, int(queued["id"]))
+        assert attempt is not None
+        if human_verified:
+            assert attempt.external_id == "Ughuman"
+        elif browser_verified:
+            # The late browser receipt is evidence only; it must not move the
+            # proposal state the already committed human verification wrote.
+            assert attempt.external_id == "Ugbrowser"
+        late = session.scalars(
+            select(AuditEvent).where(AuditEvent.event_type == "youtube_late_receipt")
+        ).all()
+        assert len(late) == 1
+        assert "browser outcome" in late[0].details_json
+        if browser_verified:
+            assert "Ugbrowser" in late[0].details_json
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("browser_verified", [True, False])
+@pytest.mark.parametrize("human_verified", [True, False])
+async def test_receipt_winning_during_human_verification_is_never_overwritten(
+    database: Database,
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+    human_verified: bool,
+    browser_verified: bool,
+) -> None:
+    proposal_id = await _scheduled_proposal(database, settings)
+    authorized = _authorized_settings(settings)
+    adapter = FakeYouTubeAdapter()
+    adapter.verify_receipt = _outcome_receipt(verified=human_verified, label="human")
+    publisher = YouTubeBrowserPublisher(database, authorized, adapter)
+    queued = publisher.queue_attempt(proposal_id)
+    attempt_id = int(queued["id"])
+    _mark_attempt_stale_submitting(database, attempt_id, proposal_id)
+    browser_receipt = _outcome_receipt(verified=browser_verified, label="browser")
+
+    def receipt_wins() -> None:
+        other_database, other = _independent_publisher(settings)
+        try:
+            other._record_receipt(attempt_id, browser_receipt)
+        finally:
+            other_database.engine.dispose()
+
+    race = _FirstSettlementWriteRace(monkeypatch, attempt_id, proposal_id, receipt_wins)
+    race.arm()
+    try:
+        verification = await publisher.verify_scheduled_post(proposal_id)
+    finally:
+        race.disarm()
+
+    assert race.fired
+    expected_status = (
+        "externally_scheduled" if browser_verified or human_verified else "publish_unverified"
+    )
+    expected_attempt = "verified" if browser_verified else "submitted_unverified"
+    assert verification.status == expected_status
+    assert verification.verified is human_verified
+    assert publisher.attempt_status(attempt_id)["status"] == expected_attempt
+    with database.session() as session:
+        proposal = session.get(Proposal, proposal_id)
+        assert proposal is not None
+        assert proposal.status == expected_status
+        if browser_verified:
+            # The first committed verified receipt identity is newer committed
+            # state; a racing verification never replaces it.
+            assert proposal.external_post_id == "Ugbrowser"
+        elif human_verified:
+            assert proposal.external_post_id == "Ughuman"
+        else:
+            assert proposal.external_post_id is None
+        attempt = session.get(PublishAttempt, attempt_id)
+        assert attempt is not None
+        if browser_verified:
+            assert attempt.external_id == "Ugbrowser"
+        elif human_verified:
+            assert attempt.external_id == "Ughuman"
+        late_verification = session.scalars(
+            select(AuditEvent).where(AuditEvent.event_type == "youtube_late_verification")
+        ).all()
+        assert len(late_verification) == 1
+        assert "human outcome" in late_verification[0].details_json
+        outcome_events = session.scalars(
+            select(AuditEvent).where(
+                AuditEvent.event_type.in_(
+                    [
+                        "youtube_schedule_verified",
+                        "youtube_submission_unverified",
+                        "youtube_conflicting_verification",
+                    ]
+                )
+            )
+        ).all()
+        assert any("human outcome" in event.details_json for event in outcome_events)
 
 
 @pytest.mark.asyncio
