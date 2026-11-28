@@ -22,7 +22,8 @@ from zoneinfo import ZoneInfo
 
 from PIL import Image
 from pydantic import BaseModel, Field
-from sqlalchemy import delete, desc, func, or_, select, update
+from sqlalchemy import Float, delete, desc, func, or_, select, update
+from sqlalchemy import cast as sqla_cast
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
@@ -148,25 +149,35 @@ PUBLISHER_BROWSER_LEASE_RETRY_SECONDS = 0.1
 PUBLISHER_BROWSER_LEASE_CLOCK_TOLERANCE_SECONDS = 1.0
 
 
-def _browser_lease_expiry_upper_bound(now_epoch: float) -> float:
+def _browser_lease_expiry_upper_bound(heartbeat_at_epoch: float) -> float:
     return (
-        now_epoch
+        heartbeat_at_epoch
         + PUBLISHER_BROWSER_LEASE_TTL_SECONDS
         + PUBLISHER_BROWSER_LEASE_CLOCK_TOLERANCE_SECONDS
     )
 
 
-def _live_browser_lease_expiry(value: object, now_epoch: float) -> bool:
+def _live_browser_lease_expiry(
+    value: object,
+    now_epoch: float,
+    heartbeat_at: object,
+) -> bool:
     """Return whether a database expiry can represent a live lease.
 
     SQLite type affinity does not enforce the REAL column type, so a corrupt row can
-    contain text. Likewise no legitimate heartbeat can expire beyond one TTL in the
-    future; such rows would otherwise deadlock every publisher process forever.
+    contain text. A live row also cannot expire more than one TTL after its own
+    heartbeat; checking that relationship, rather than only the wall clock, keeps the
+    corruption guard safe across system-clock adjustments.
     """
     if not isinstance(value, (int, float)) or not math.isfinite(value):
         return False
+    if not isinstance(heartbeat_at, datetime):
+        return False
+    aware_heartbeat = (
+        heartbeat_at if heartbeat_at.tzinfo is not None else heartbeat_at.replace(tzinfo=UTC)
+    )
     expiry = float(value)
-    return now_epoch < expiry <= _browser_lease_expiry_upper_bound(now_epoch)
+    return now_epoch < expiry <= _browser_lease_expiry_upper_bound(aware_heartbeat.timestamp())
 
 
 class YouTubeBrowserAdapter(Protocol):
@@ -1165,6 +1176,7 @@ class BrowserPublishingLease:
     def _heartbeat_once(self) -> None:
         try:
             with self.database.session() as session:
+                now_epoch = time.time()
                 result = cast(
                     CursorResult[Any],
                     session.execute(
@@ -1174,8 +1186,8 @@ class BrowserPublishingLease:
                             PublisherBrowserLease.owner_token == self.owner_token,
                         )
                         .values(
-                            heartbeat_at=datetime.now(UTC),
-                            expires_at_epoch=time.time() + self.ttl_seconds,
+                            heartbeat_at=datetime.fromtimestamp(now_epoch, UTC),
+                            expires_at_epoch=now_epoch + self.ttl_seconds,
                         )
                     ),
                 )
@@ -1236,6 +1248,10 @@ class YouTubeBrowserPublisher:
             try:
                 with self.database.session() as session:
                     now_epoch = time.time()
+                    heartbeat_epoch = sqla_cast(
+                        func.strftime("%s", PublisherBrowserLease.heartbeat_at),
+                        Float,
+                    )
                     session.execute(
                         delete(PublisherBrowserLease).where(
                             PublisherBrowserLease.publisher == self.publisher_name,
@@ -1244,12 +1260,13 @@ class YouTubeBrowserPublisher:
                                 func.typeof(PublisherBrowserLease.expires_at_epoch).not_in(
                                     ("integer", "real")
                                 ),
+                                heartbeat_epoch.is_(None),
                                 PublisherBrowserLease.expires_at_epoch
-                                > _browser_lease_expiry_upper_bound(now_epoch),
+                                > heartbeat_epoch + _browser_lease_expiry_upper_bound(0.0),
                             ),
                         )
                     )
-                    now = datetime.now(UTC)
+                    now = datetime.fromtimestamp(now_epoch, UTC)
                     session.add(
                         PublisherBrowserLease(
                             publisher=self.publisher_name,
@@ -1257,7 +1274,7 @@ class YouTubeBrowserPublisher:
                             attempt_id=attempt_id,
                             acquired_at=now,
                             heartbeat_at=now,
-                            expires_at_epoch=(time.time() + PUBLISHER_BROWSER_LEASE_TTL_SECONDS),
+                            expires_at_epoch=(now_epoch + PUBLISHER_BROWSER_LEASE_TTL_SECONDS),
                         )
                     )
                     session.flush()
@@ -2042,7 +2059,11 @@ class YouTubeBrowserPublisher:
             leased_attempt_id = (
                 active_lease.attempt_id
                 if active_lease is not None
-                and _live_browser_lease_expiry(active_lease.expires_at_epoch, time.time())
+                and _live_browser_lease_expiry(
+                    active_lease.expires_at_epoch,
+                    time.time(),
+                    active_lease.heartbeat_at,
+                )
                 else None
             )
             attempts = session.scalars(
