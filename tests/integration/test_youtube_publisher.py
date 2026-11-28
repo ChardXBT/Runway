@@ -1,15 +1,20 @@
 from __future__ import annotations
 
 import asyncio
+import multiprocessing
 import threading
+import traceback
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from zoneinfo import ZoneInfo
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from sqlalchemy import select
+from sqlalchemy.orm import Session
 
 from runway.analysis.service import AnalysisService
 from runway.api.proposal_routes import build_proposal_router
@@ -99,6 +104,55 @@ class FakeYouTubeAdapter:
     async def remove(self, post: PreparedPost) -> BrowserMutationReceipt:
         self.remove_calls.append(post)
         return self.remove_receipt
+
+
+def _queue_attempt_in_independent_process(
+    data_dir: str,
+    proposal_id: int,
+    barrier: Any,
+    results: Any,
+) -> None:
+    """Queue from a fresh publisher/database connection, as a separate process would.
+
+    The flush gate holds both workers after their existence checks and before
+    their competing INSERTs, making the cross-process race deterministic.
+    """
+
+    original_flush = Session.flush
+
+    def gated_flush(session: Session) -> None:
+        if any(
+            isinstance(item, PublishAttempt) and item.status == "queued" for item in session.new
+        ):
+            barrier.wait(timeout=15)
+        original_flush(session)
+
+    try:
+        Session.flush = gated_flush  # type: ignore[method-assign]
+        process_settings = Settings(
+            data_dir=Path(data_dir),
+            discovery_secondary_topics="",
+            publishing_mode="authorized_browser",
+            publishing_enabled=True,
+            youtube_automation_authorized=True,
+        )
+        process_database = Database(process_settings)
+        try:
+            publisher = YouTubeBrowserPublisher(
+                process_database,
+                process_settings,
+                FakeYouTubeAdapter(),
+            )
+            results.put({"result": publisher.queue_attempt(proposal_id)})
+        finally:
+            process_database.engine.dispose()
+    except BaseException as exc:  # multiprocessing assertions need the remote failure detail
+        results.put(
+            {
+                "error": f"{type(exc).__name__}: {exc}",
+                "traceback": traceback.format_exc(),
+            }
+        )
 
 
 def _authorized_settings(settings: Settings) -> Settings:
@@ -496,6 +550,124 @@ async def test_editorial_approval_queue_schedules_once_without_rights_gate(
 
 
 @pytest.mark.asyncio
+async def test_independent_processes_cannot_persist_duplicate_live_queue_attempts(
+    database: Database,
+    settings: Settings,
+) -> None:
+    proposal_id = await _scheduled_proposal(database, settings)
+    context = multiprocessing.get_context("spawn")
+    barrier = context.Barrier(2)
+    results = context.Queue()
+    processes = [
+        context.Process(
+            target=_queue_attempt_in_independent_process,
+            args=(str(settings.resolved_data_dir), proposal_id, barrier, results),
+            daemon=True,
+        )
+        for _ in range(2)
+    ]
+
+    for process in processes:
+        process.start()
+    for process in processes:
+        process.join(30)
+    for process in processes:
+        if process.is_alive():
+            process.terminate()
+            process.join(5)
+
+    outcomes = [results.get(timeout=2) for _ in range(2)]
+    errors = [outcome for outcome in outcomes if "error" in outcome]
+    assert not errors, errors
+    ids = {int(outcome["result"]["id"]) for outcome in outcomes}
+    assert len(ids) == 1
+    with database.session() as session:
+        rows = session.scalars(
+            select(PublishAttempt).where(
+                PublishAttempt.proposal_id == proposal_id,
+                PublishAttempt.status == "queued",
+                PublishAttempt.submitted_at.is_(None),
+                PublishAttempt.completed_at.is_(None),
+            )
+        ).all()
+    assert len(rows) == 1
+    assert rows[0].id in ids
+
+
+@pytest.mark.asyncio
+async def test_prepare_attempt_refuses_to_create_a_parallel_confirmation_for_queued_work(
+    database: Database,
+    settings: Settings,
+) -> None:
+    proposal_id = await _scheduled_proposal(database, settings)
+    adapter = FakeYouTubeAdapter()
+    publisher = YouTubeBrowserPublisher(database, _authorized_settings(settings), adapter)
+    queued = publisher.queue_attempt(proposal_id)
+
+    with pytest.raises(ValueError, match="already queued"):
+        await publisher.prepare_attempt(proposal_id)
+
+    assert adapter.schedule_calls == []
+    with database.session() as session:
+        rows = session.scalars(
+            select(PublishAttempt).where(PublishAttempt.proposal_id == proposal_id)
+        ).all()
+    assert [row.id for row in rows] == [int(queued["id"])]
+    assert rows[0].status == "queued"
+
+
+@pytest.mark.asyncio
+async def test_failed_before_submission_retry_replaces_only_the_terminal_attempt(
+    database: Database,
+    settings: Settings,
+) -> None:
+    class FailOnceScheduleAdapter(FakeYouTubeAdapter):
+        async def schedule(self, post: PreparedPost) -> BrowserScheduleReceipt:
+            self.schedule_calls.append(post)
+            if len(self.schedule_calls) == 1:
+                raise RuntimeError("browser closed before confirming the composer")
+            return self.schedule_receipt
+
+    proposal_id = await _scheduled_proposal(database, settings)
+    adapter = FailOnceScheduleAdapter()
+    publisher = YouTubeBrowserPublisher(database, _authorized_settings(settings), adapter)
+    queued = publisher.queue_attempt(proposal_id)
+
+    with pytest.raises(RuntimeError, match="browser closed"):
+        await publisher.process_queued_attempt(int(queued["id"]))
+    assert publisher.attempt_status(int(queued["id"]))["status"] == ("failed_before_submission")
+
+    retried = publisher.queue_attempt(
+        proposal_id,
+        trigger="human_retry_after_failed_before_submission",
+    )
+    assert int(retried["id"]) != int(queued["id"])
+    assert retried["status"] == "queued"
+    with database.session() as session:
+        rows = session.scalars(
+            select(PublishAttempt).where(PublishAttempt.proposal_id == proposal_id)
+        ).all()
+        live = [
+            row
+            for row in rows
+            if row.status in {"prepared", "queued", "submitting", "blocked_session"}
+        ]
+    assert [row.id for row in live] == [int(retried["id"])]
+
+    result = await publisher.process_queued_attempt(int(retried["id"]))
+
+    assert result.status == "externally_scheduled"
+    assert len(adapter.schedule_calls) == 2
+    assert publisher.attempt_status(int(retried["id"]))["status"] == "verified"
+    with database.session() as session:
+        rows = session.scalars(
+            select(PublishAttempt).where(PublishAttempt.proposal_id == proposal_id)
+        ).all()
+    assert len(rows) == 2
+    assert {row.status for row in rows} == {"failed_before_submission", "verified"}
+
+
+@pytest.mark.asyncio
 async def test_blocked_session_attempt_can_resume_without_duplicate_submission(
     database: Database,
     settings: Settings,
@@ -513,6 +685,15 @@ async def test_blocked_session_attempt_can_resume_without_duplicate_submission(
     assert publisher.attempt_status(int(queued["id"]))["status"] == "blocked_session"
     assert adapter.schedule_calls == []
 
+    repeated = publisher.queue_attempt(proposal_id)
+    assert repeated["id"] == queued["id"]
+    assert repeated["status"] == "blocked_session"
+    with database.session() as session:
+        rows = session.scalars(
+            select(PublishAttempt).where(PublishAttempt.proposal_id == proposal_id)
+        ).all()
+    assert len(rows) == 1
+
     adapter.session_valid = True
     assert publisher.requeue_blocked_session_attempts() == 1
     assert publisher.requeue_blocked_session_attempts() == 0
@@ -521,6 +702,86 @@ async def test_blocked_session_attempt_can_resume_without_duplicate_submission(
     assert result.status == "externally_scheduled"
     assert len(adapter.schedule_calls) == 1
     assert publisher.attempt_status(int(queued["id"]))["status"] == "verified"
+
+
+@pytest.mark.asyncio
+async def test_legacy_terminal_duplicate_does_not_hide_or_freeze_blocked_session(
+    database: Database,
+    settings: Settings,
+) -> None:
+    proposal_id = await _scheduled_proposal(database, settings)
+    adapter = FakeYouTubeAdapter()
+    publisher = YouTubeBrowserPublisher(database, _authorized_settings(settings), adapter)
+    queued = publisher.queue_attempt(proposal_id)
+    now = datetime.now(UTC)
+    with database.session() as session:
+        blocked = session.get(PublishAttempt, int(queued["id"]))
+        assert blocked is not None
+        blocked.status = "blocked_session"
+        blocked.completed_at = now
+        blocked.error_summary = "session invalid"
+        session.add(
+            PublishAttempt(
+                proposal_id=proposal_id,
+                publisher=publisher.publisher_name,
+                status="invalidated",
+                confirmation_token_hash="f" * 64,
+                payload_hash="e" * 64,
+                planned_publish_at="2030-01-01T10:00:00-05:00",
+                expires_at=now + timedelta(days=1),
+                completed_at=now,
+            )
+        )
+
+    coordinator = PublisherQueueCoordinator(publisher)
+    status = coordinator.status()
+
+    assert status["paused"] is True
+    assert status["paused_reason"] == "session invalid"
+    assert publisher.requeue_blocked_session_attempts() == 1
+    assert publisher.attempt_status(int(queued["id"]))["status"] == "queued"
+
+    result = await publisher.process_queued_attempt(int(queued["id"]))
+
+    assert result.status == "externally_scheduled"
+    assert len(adapter.schedule_calls) == 1
+    assert publisher.attempt_status(int(queued["id"]))["status"] == "verified"
+
+
+@pytest.mark.asyncio
+async def test_newer_unknown_attempt_keeps_blocked_session_fail_closed(
+    database: Database,
+    settings: Settings,
+) -> None:
+    proposal_id = await _scheduled_proposal(database, settings)
+    publisher = YouTubeBrowserPublisher(
+        database, _authorized_settings(settings), FakeYouTubeAdapter()
+    )
+    queued = publisher.queue_attempt(proposal_id)
+    now = datetime.now(UTC)
+    with database.session() as session:
+        blocked = session.get(PublishAttempt, int(queued["id"]))
+        assert blocked is not None
+        blocked.status = "blocked_session"
+        blocked.completed_at = now
+        blocked.error_summary = "session invalid"
+        session.add(
+            PublishAttempt(
+                proposal_id=proposal_id,
+                publisher=publisher.publisher_name,
+                # A queued row with completed_at violates the lifecycle
+                # invariants, so it resolves to UNKNOWN outside the partial index.
+                status="queued",
+                confirmation_token_hash="f" * 64,
+                payload_hash="e" * 64,
+                planned_publish_at="2030-01-01T10:00:00-05:00",
+                expires_at=now + timedelta(days=1),
+                completed_at=now,
+            )
+        )
+
+    assert publisher.requeue_blocked_session_attempts() == 0
+    assert publisher.attempt_status(int(queued["id"]))["status"] == "blocked_session"
 
 
 @pytest.mark.asyncio
@@ -1288,7 +1549,7 @@ async def test_publish_attempts_written_by_raw_string_code_load_into_declared_st
         attempts = [
             PublishAttempt(
                 proposal_id=proposal_id,
-                publisher=publisher.publisher_name,
+                publisher=f"{publisher.publisher_name}-fixture-{raw_status}",
                 status=raw_status,
                 confirmation_token_hash=f"{index:064d}",
                 payload_hash="e" * 64,
@@ -1564,11 +1825,12 @@ async def test_rows_written_by_base_code_paths_load_into_declared_states(
         # prepare_schedule ("prepared") / _queue_preflight_in_session ("queued")
         now = datetime.now(UTC)
         with database.session() as session:
+            fixture_index = next(counter)
             attempt = PublishAttempt(
                 proposal_id=proposal_id,
-                publisher=publisher.publisher_name,
+                publisher=f"{publisher.publisher_name}-fixture-{fixture_index}",
                 status=status,
-                confirmation_token_hash=f"{next(counter):064d}",
+                confirmation_token_hash=f"{fixture_index:064d}",
                 payload_hash="e" * 64,
                 planned_publish_at="2030-01-01T10:00:00-05:00",
                 expires_at=now + timedelta(days=1),
