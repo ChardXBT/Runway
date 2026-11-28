@@ -2455,7 +2455,7 @@ class YouTubeBrowserPublisher:
                         "external_id": receipt.external_id,
                         "external_url": receipt.external_url,
                         "screenshot_paths_json": json.dumps(receipt.screenshot_paths),
-                        "error_summary": None if receipt.verified else receipt.detail[:2000],
+                        "error_summary": None if receipt.verified else receipt.detail,
                     },
                 )
                 if not claimed:
@@ -3121,7 +3121,7 @@ class YouTubeBrowserPublisher:
                     "external_id": receipt.external_id,
                     "external_url": receipt.external_url,
                     "screenshot_paths_json": json.dumps(receipt.screenshot_paths),
-                    "error_summary": None if receipt.verified else receipt.detail[:2000],
+                    "error_summary": None if receipt.verified else receipt.detail,
                 },
             )
             if not claimed:

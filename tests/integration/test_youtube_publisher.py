@@ -2837,6 +2837,39 @@ async def test_receipt_commit_before_verification_write_does_not_use_stale_sqlit
 
 
 @pytest.mark.asyncio
+async def test_repeat_verification_adds_audit_without_replacing_first_committed_evidence(
+    database: Database,
+    settings: Settings,
+) -> None:
+    proposal_id = await _scheduled_proposal(database, settings)
+    adapter = FakeYouTubeAdapter()
+    adapter.schedule_receipt = _outcome_receipt(verified=True, label="browser")
+    publisher = YouTubeBrowserPublisher(database, _authorized_settings(settings), adapter)
+    queued = publisher.queue_attempt(proposal_id)
+    await publisher.process_queued_attempt(int(queued["id"]))
+    with database.session() as session:
+        proposal = session.get(Proposal, proposal_id)
+        assert proposal is not None
+        first_verified_at = proposal.scheduled_verified_at
+    assert first_verified_at is not None
+
+    adapter.verify_receipt = _outcome_receipt(verified=True, label="human")
+    verification = await publisher.verify_scheduled_post(proposal_id)
+
+    assert verification.status == "externally_scheduled"
+    with database.session() as session:
+        proposal = session.get(Proposal, proposal_id)
+        audits = session.scalars(
+            select(AuditEvent).where(AuditEvent.event_type == "youtube_schedule_verified")
+        ).all()
+    assert proposal is not None
+    assert proposal.external_post_id == "Ugbrowser"
+    assert proposal.external_post_url == "https://www.youtube.com/post/Ugbrowser"
+    assert proposal.scheduled_verified_at == first_verified_at
+    assert any("human outcome" in event.details_json for event in audits)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "committed_status",
     [
