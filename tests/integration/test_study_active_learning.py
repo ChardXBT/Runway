@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 from sqlalchemy import event, func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from runway.capture.service import CaptureService
@@ -852,6 +853,33 @@ def test_concurrent_identical_active_learning_selections_share_one_batch(
         batches = session.scalars(select(ActiveLearningBatch)).all()
     assert len(batches) == 1
     assert batches[0].selection_count == 3
+
+
+def test_active_learning_integrity_fallback_does_not_hide_unrelated_errors(
+    database: Database,
+    settings: Settings,
+) -> None:
+    CaptureService(database, settings).run_fixture()
+    service = ActiveLearningService(database, settings)
+    cases = _active_learning_cases(count=1)
+
+    def before_flush(session: Session, flush_context: object, instances: object) -> None:
+        if any(isinstance(item, ActiveLearningBatch) for item in session.new):
+            raise IntegrityError(
+                "INSERT",
+                {},
+                Exception("UNIQUE constraint failed: unrelated_table.value"),
+            )
+
+    event.listen(Session, "before_flush", before_flush)
+    try:
+        with pytest.raises(IntegrityError, match="unrelated_table"):
+            service.select(cases, target="caption", limit=1, seed=7)
+    finally:
+        event.remove(Session, "before_flush", before_flush)
+
+    with database.session() as session:
+        assert session.scalar(select(func.count(ActiveLearningBatch.id))) == 0
 
 
 def test_active_learning_out_of_order_and_repeated_selection_share_one_batch(
