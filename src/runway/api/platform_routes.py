@@ -11,6 +11,7 @@ from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 
+from runway.api.pagination import SQLiteNonNegativeInt64Query
 from runway.config import Settings
 from runway.db.base import Database
 from runway.db.identifiers import DatabaseId
@@ -632,7 +633,7 @@ def build_platform_router(database: Database, settings: Settings) -> APIRouter:
         sort: Literal["published_at", "view_count", "like_count", "comment_count"] = "published_at",
         order: Literal["asc", "desc"] = "desc",
         limit: int = Query(default=50, ge=1, le=200),
-        offset: int = Query(default=0, ge=0),
+        offset: SQLiteNonNegativeInt64Query = 0,
     ) -> dict[str, object]:
         return content_service.list_items(
             platform=platform,
@@ -866,7 +867,7 @@ def build_platform_router(database: Database, settings: Settings) -> APIRouter:
         content_id: DatabaseId | None = Query(default=None),
         q: str | None = Query(default=None, max_length=200),
         limit: int = Query(default=50, ge=1, le=200),
-        offset: int = Query(default=0, ge=0),
+        offset: SQLiteNonNegativeInt64Query = 0,
     ) -> dict[str, object]:
         return inbox_service.list_comments(
             platform=platform,
