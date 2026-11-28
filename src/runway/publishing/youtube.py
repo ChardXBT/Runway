@@ -160,30 +160,112 @@ async def _drain_asyncio_task(task: asyncio.Task[Any]) -> None:
             await asyncio.sleep(BROWSER_OPERATION_DRAIN_SECONDS)
 
 
+def _completed_task_outcome(task: asyncio.Task[Any]) -> tuple[Any | None, BaseException | None]:
+    if task.cancelled():
+        return None, asyncio.CancelledError()
+    error = task.exception()
+    if error is not None:
+        return None, error
+    return task.result(), None
+
+
+class _BrowserLeaseHolder:
+    """Mutable lease ownership handoff between the caller and a detached operation."""
+
+    def __init__(self, lease: BrowserPublishingLease) -> None:
+        self._lease: BrowserPublishingLease | None = lease
+
+    def detach(self) -> BrowserPublishingLease | None:
+        lease = self._lease
+        self._lease = None
+        return lease
+
+    def release(self) -> None:
+        lease = self._lease
+        self._lease = None
+        if lease is not None:
+            lease.release()
+
+
+_TRACKED_BROWSER_OPERATIONS: set[asyncio.Task[Any]] = set()
+_TRACKED_BROWSER_OPERATIONS_LOCK = threading.Lock()
+
+
+def _track_detached_browser_operation(
+    task: asyncio.Task[Any],
+    lease: BrowserPublishingLease,
+    settle: Callable[[Any | None, BaseException | None], None],
+) -> None:
+    """Keep lease ownership attached to browser work after its caller is cancelled."""
+
+    def finish(result: Any | None, error: BaseException | None) -> None:
+        try:
+            settle(result, error)
+        except BaseException:
+            logger.warning("cancelled publisher browser operation settlement failed", exc_info=True)
+        finally:
+            lease.release()
+
+    def done_callback(done_task: asyncio.Task[Any]) -> None:
+        with _TRACKED_BROWSER_OPERATIONS_LOCK:
+            _TRACKED_BROWSER_OPERATIONS.discard(done_task)
+        result, error = _completed_task_outcome(done_task)
+        settlement = threading.Thread(
+            target=finish,
+            args=(result, error),
+            name="runway-publisher-browser-settlement",
+            daemon=True,
+        )
+        try:
+            settlement.start()
+        except BaseException:
+            logger.warning("could not start publisher browser settlement thread", exc_info=True)
+            lease.release()
+
+    with _TRACKED_BROWSER_OPERATIONS_LOCK:
+        _TRACKED_BROWSER_OPERATIONS.add(task)
+    task.add_done_callback(done_callback)
+
+
 async def _browser_operation_outcome(
     operation: Coroutine[Any, Any, T],
-) -> tuple[bool, T | None, BaseException | None]:
-    """Run a browser operation to completion even if the caller is cancelled.
+    *,
+    lease_holder: _BrowserLeaseHolder | None = None,
+    settle_detached: Callable[[T | None, BaseException | None], None] | None = None,
+) -> tuple[bool, T | None, BaseException | None, bool]:
+    """Run browser work cancellation-safely.
 
-    `asyncio.to_thread` cannot stop a running Playwright thread. Shielding alone
-    would keep that thread alive but orphaned, so a cancelled caller must still
-    drain the task and inspect its outcome before any browser lease is released.
+    The returned tuple is `(cancelled, result, error, detached)`. A shielded
+    operation is never cancelled just because its caller is cancelled: if it has
+    already finished, its outcome is returned for synchronous accounting; if it
+    is still running under a lease, ownership is detached and tracked until the
+    operation finishes. Without a lease the caller drains it before continuing.
     """
     task = asyncio.create_task(operation)
     try:
-        return False, await asyncio.shield(task), None
+        return False, await asyncio.shield(task), None, False
     except asyncio.CancelledError:
         pass
     except Exception as exc:
-        return False, None, exc
+        return False, None, exc, False
+
+    if task.done():
+        result, error = _completed_task_outcome(task)
+        return True, cast(T | None, result), error, False
+
+    if lease_holder is not None and settle_detached is not None:
+        lease = lease_holder.detach()
+        if lease is not None:
+
+            def settle(result: Any | None, error: BaseException | None) -> None:
+                settle_detached(cast(T | None, result), error)
+
+            _track_detached_browser_operation(task, lease, settle)
+            return True, None, None, True
 
     await _drain_asyncio_task(task)
-    if task.cancelled():
-        return True, None, asyncio.CancelledError()
-    error = task.exception()
-    if error is not None:
-        return True, None, error
-    return True, task.result(), None
+    result, error = _completed_task_outcome(task)
+    return True, cast(T | None, result), error, False
 
 
 def _browser_lease_expiry_upper_bound(heartbeat_at_epoch: float) -> float:
@@ -1446,8 +1528,13 @@ class YouTubeBrowserPublisher:
                 },
             )
 
-    async def _validated_adapter_session(self, *, source: str) -> PublisherSessionStatus:
-        cancelled, status, error = await _browser_operation_outcome(self.adapter.validate_session())
+    def _record_adapter_session_outcome(
+        self,
+        status: PublisherSessionStatus | None,
+        error: BaseException | None,
+        *,
+        source: str,
+    ) -> PublisherSessionStatus:
         if error is not None:
             self._record_session_status(
                 PublisherSessionStatus(
@@ -1458,15 +1545,45 @@ class YouTubeBrowserPublisher:
                 source=source,
                 error_type=type(error).__name__,
             )
-            if cancelled:
-                raise asyncio.CancelledError() from error
             raise error
         if status is None:
             raise RuntimeError("publisher session validation returned no status")
         self._record_session_status(status, source=source)
+        return status
+
+    async def _validated_adapter_session(
+        self,
+        *,
+        source: str,
+        lease_holder: _BrowserLeaseHolder | None = None,
+        detached_settlement: Callable[
+            [PublisherSessionStatus | None, BaseException | None],
+            None,
+        ]
+        | None = None,
+    ) -> PublisherSessionStatus:
+        def settle_detached(
+            result: PublisherSessionStatus | None,
+            outcome_error: BaseException | None,
+        ) -> None:
+            self._record_adapter_session_outcome(result, outcome_error, source=source)
+
+        cancelled, status, error, detached = await _browser_operation_outcome(
+            self.adapter.validate_session(),
+            lease_holder=lease_holder,
+            settle_detached=detached_settlement or settle_detached,
+        )
+        if detached:
+            raise asyncio.CancelledError()
+        try:
+            settled = self._record_adapter_session_outcome(status, error, source=source)
+        except BaseException as exc:
+            if cancelled:
+                raise asyncio.CancelledError() from exc
+            raise
         if cancelled:
             raise asyncio.CancelledError()
-        return status
+        return settled
 
     def _record_session_status(
         self,
@@ -1715,6 +1832,25 @@ class YouTubeBrowserPublisher:
             channel_name=self.settings.channel_name,
         )
 
+    def _record_browser_schedule_outcome(
+        self,
+        attempt_id: int,
+        receipt: BrowserScheduleReceipt | None,
+        error: BaseException | None,
+    ) -> PublishResult:
+        if error is not None:
+            self._record_failure(attempt_id, str(error))
+            raise error
+        if receipt is None:
+            detail = "publisher browser operation returned no receipt"
+            self._record_failure(attempt_id, detail)
+            raise RuntimeError(detail)
+        if not receipt.submitted:
+            detail = "publisher adapter returned without a confirmed submission attempt"
+            self._record_failure(attempt_id, detail)
+            raise RuntimeError(detail)
+        return self._record_receipt(attempt_id, receipt)
+
     async def confirm_schedule(
         self,
         attempt_id: int,
@@ -1726,37 +1862,42 @@ class YouTubeBrowserPublisher:
         self._require_enabled()
         if not self._confirm_lock.acquire(blocking=False):
             raise ValueError("another YouTube scheduling confirmation is already running")
-        lease: BrowserPublishingLease | None = None
+        lease_holder: _BrowserLeaseHolder | None = None
         try:
-            lease = await self._acquire_browser_publishing_lease_async(attempt_id)
+            lease_holder = _BrowserLeaseHolder(
+                await self._acquire_browser_publishing_lease_async(attempt_id)
+            )
             post = self._consume_confirmation(
                 attempt_id,
                 confirmation_token=confirmation_token,
                 confirmation_phrase=confirmation_phrase,
             )
-            cancelled, receipt, error = await _browser_operation_outcome(
-                self.adapter.schedule(post)
+
+            def settle_detached(
+                receipt: BrowserScheduleReceipt | None,
+                outcome_error: BaseException | None,
+            ) -> None:
+                self._record_browser_schedule_outcome(attempt_id, receipt, outcome_error)
+
+            cancelled, receipt, error, detached = await _browser_operation_outcome(
+                self.adapter.schedule(post),
+                lease_holder=lease_holder,
+                settle_detached=settle_detached,
             )
-            if error is not None:
-                self._record_failure(attempt_id, str(error))
+            if detached:
+                raise asyncio.CancelledError()
+            try:
+                result = self._record_browser_schedule_outcome(attempt_id, receipt, error)
+            except BaseException as exc:
                 if cancelled:
-                    raise asyncio.CancelledError() from error
-                raise error
-            if receipt is None:
-                raise RuntimeError("publisher browser operation returned no receipt")
-            if not receipt.submitted:
-                detail = "publisher adapter returned without a confirmed submission attempt"
-                self._record_failure(attempt_id, detail)
-                if cancelled:
-                    raise asyncio.CancelledError()
-                raise RuntimeError(detail)
-            result = self._record_receipt(attempt_id, receipt)
+                    raise asyncio.CancelledError() from exc
+                raise
             if cancelled:
                 raise asyncio.CancelledError()
             return result
         finally:
-            if lease is not None:
-                lease.release()
+            if lease_holder is not None:
+                lease_holder.release()
             self._confirm_lock.release()
 
     def queue_attempt(
@@ -2227,9 +2368,11 @@ class YouTubeBrowserPublisher:
                     f"publish attempt {attempt_id} was superseded before submission"
                 )
         await self._acquire_confirm_lock()
-        lease: BrowserPublishingLease | None = None
+        lease_holder: _BrowserLeaseHolder | None = None
         try:
-            lease = await self._acquire_browser_publishing_lease_async(attempt_id)
+            lease_holder = _BrowserLeaseHolder(
+                await self._acquire_browser_publishing_lease_async(attempt_id)
+            )
             with self.database.session() as session:
                 attempt = session.get(PublishAttempt, attempt_id)
                 if attempt is None:
@@ -2241,8 +2384,32 @@ class YouTubeBrowserPublisher:
                 blocked_reason = self.blocked_session_pause_reason(session)
                 if blocked_reason is not None:
                     raise ValueError(blocked_reason)
+
+            def settle_detached_validation(
+                result: PublisherSessionStatus | None,
+                outcome_error: BaseException | None,
+            ) -> None:
+                try:
+                    status = self._record_adapter_session_outcome(
+                        result,
+                        outcome_error,
+                        source="queue_preflight",
+                    )
+                except BaseException as exc:
+                    self._record_preflight_failure(
+                        attempt_id,
+                        f"{type(exc).__name__}: {exc}",
+                    )
+                    raise
+                if not status.valid:
+                    self._record_preflight_failure(attempt_id, status.detail)
+
             try:
-                session_status = await self._validated_adapter_session(source="queue_preflight")
+                session_status = await self._validated_adapter_session(
+                    source="queue_preflight",
+                    lease_holder=lease_holder,
+                    detached_settlement=settle_detached_validation,
+                )
             except Exception as exc:
                 # A failed session check (including a Google challenge, which
                 # Runway never handles itself) happens before the composer is
@@ -2263,29 +2430,32 @@ class YouTubeBrowserPublisher:
                     )
                 raise ValueError(session_status.detail)
             post = self._consume_queued_attempt(attempt_id)
-            cancelled, receipt, error = await _browser_operation_outcome(
-                self.adapter.schedule(post)
+
+            def settle_detached_schedule(
+                receipt: BrowserScheduleReceipt | None,
+                outcome_error: BaseException | None,
+            ) -> None:
+                self._record_browser_schedule_outcome(attempt_id, receipt, outcome_error)
+
+            cancelled, receipt, error, detached = await _browser_operation_outcome(
+                self.adapter.schedule(post),
+                lease_holder=lease_holder,
+                settle_detached=settle_detached_schedule,
             )
-            if error is not None:
-                self._record_failure(attempt_id, str(error))
+            if detached:
+                raise asyncio.CancelledError()
+            try:
+                result = self._record_browser_schedule_outcome(attempt_id, receipt, error)
+            except BaseException as exc:
                 if cancelled:
-                    raise asyncio.CancelledError() from error
-                raise error
-            if receipt is None:
-                raise RuntimeError("publisher browser operation returned no receipt")
-            if not receipt.submitted:
-                detail = "publisher adapter returned without a confirmed submission attempt"
-                self._record_failure(attempt_id, detail)
-                if cancelled:
-                    raise asyncio.CancelledError()
-                raise RuntimeError(detail)
-            result = self._record_receipt(attempt_id, receipt)
+                    raise asyncio.CancelledError() from exc
+                raise
             if cancelled:
                 raise asyncio.CancelledError()
             return result
         finally:
-            if lease is not None:
-                lease.release()
+            if lease_holder is not None:
+                lease_holder.release()
             self._confirm_lock.release()
 
     async def update_lineup(

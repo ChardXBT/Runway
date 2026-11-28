@@ -479,6 +479,15 @@ def _recover_with_independent_publisher(settings: Settings) -> int:
         other_database.engine.dispose()
 
 
+async def _wait_until(predicate: Any, *, timeout: float = 2.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("condition was not met before the timeout")
+
+
 def _verified_race_receipt() -> BrowserScheduleReceipt:
     return BrowserScheduleReceipt(
         submitted=True,
@@ -1819,16 +1828,21 @@ async def test_cancelled_browser_schedule_cannot_overlap_the_next_lease(
     try:
         assert await asyncio.to_thread(first_started.wait, 2)
         first_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(first_task, timeout=1)
+        with database.session() as session:
+            assert (
+                session.get(PublisherBrowserLease, YouTubeBrowserPublisher.publisher_name)
+                is not None
+            )
+
         second_task = asyncio.create_task(
             second_publisher.process_queued_attempt(second_attempt_id)
         )
         await asyncio.sleep(0.2)
-        assert not first_task.done()
         assert not second_started.is_set()
 
         release_first_browser.set()
-        with pytest.raises(asyncio.CancelledError):
-            await asyncio.wait_for(first_task, timeout=2)
         await asyncio.wait_for(second_task, timeout=5)
     finally:
         release_first_browser.set()
@@ -1877,23 +1891,28 @@ async def test_cancelled_manual_confirmation_records_receipt_before_lease_releas
     try:
         assert await asyncio.to_thread(browser_started.wait, 2)
         confirm_task.cancel()
-        await asyncio.sleep(0.1)
-        assert not confirm_task.done()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(confirm_task, timeout=1)
+        assert adapter.schedule_calls == []
         with database.session() as session:
             assert session.get(PublisherBrowserLease, publisher.publisher_name) is not None
 
         release_browser.set()
-        with pytest.raises(asyncio.CancelledError):
-            await asyncio.wait_for(confirm_task, timeout=2)
+        await _wait_until(
+            lambda: publisher.attempt_status(preparation.attempt_id)["status"] == "verified"
+        )
     finally:
         release_browser.set()
         if not confirm_task.done():
             confirm_task.cancel()
 
     assert len(adapter.schedule_calls) == 1
-    assert publisher.attempt_status(preparation.attempt_id)["status"] == "verified"
-    with database.session() as session:
-        assert session.get(PublisherBrowserLease, publisher.publisher_name) is None
+
+    def lease_absent() -> bool:
+        with database.session() as session:
+            return session.get(PublisherBrowserLease, publisher.publisher_name) is None
+
+    await _wait_until(lease_absent)
 
 
 @pytest.mark.asyncio
@@ -1931,22 +1950,73 @@ async def test_cancelled_queue_preflight_validation_drains_thread_before_lease_r
     try:
         assert await asyncio.to_thread(validation_started.wait, 2)
         process_task.cancel()
-        await asyncio.sleep(0.1)
-        assert not process_task.done()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(process_task, timeout=1)
         with database.session() as session:
             assert session.get(PublisherBrowserLease, publisher.publisher_name) is not None
 
         release_validation.set()
-        with pytest.raises(asyncio.CancelledError):
-            await asyncio.wait_for(process_task, timeout=2)
     finally:
         release_validation.set()
         if not process_task.done():
             process_task.cancel()
 
     assert publisher.attempt_status(attempt_id)["status"] == "queued"
-    with database.session() as session:
-        assert session.get(PublisherBrowserLease, publisher.publisher_name) is None
+
+    def lease_absent() -> bool:
+        with database.session() as session:
+            return session.get(PublisherBrowserLease, publisher.publisher_name) is None
+
+    await _wait_until(lease_absent)
+
+
+@pytest.mark.asyncio
+async def test_detached_browser_failure_is_recorded_before_lease_release(
+    database: Database,
+    settings: Settings,
+) -> None:
+    proposal_id = await _scheduled_proposal(database, settings)
+    browser_started = threading.Event()
+    release_browser = threading.Event()
+
+    class FailingThreadedAdapter(FakeYouTubeAdapter):
+        async def schedule(self, post: PreparedPost) -> BrowserScheduleReceipt:
+            return await asyncio.to_thread(self._schedule_in_thread, post)
+
+        def _schedule_in_thread(self, post: PreparedPost) -> BrowserScheduleReceipt:
+            browser_started.set()
+            release_browser.wait(timeout=10)
+            raise RuntimeError("browser thread exploded before submission")
+
+    publisher = YouTubeBrowserPublisher(
+        database,
+        _authorized_settings(settings),
+        FailingThreadedAdapter(),
+    )
+    queued = publisher.queue_attempt(proposal_id)
+    attempt_id = int(queued["id"])
+    process_task = asyncio.create_task(publisher.process_queued_attempt(attempt_id))
+    try:
+        assert await asyncio.to_thread(browser_started.wait, 2)
+        process_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(process_task, timeout=1)
+        release_browser.set()
+        await _wait_until(
+            lambda: publisher.attempt_status(attempt_id)["status"] == "failed_before_submission"
+        )
+    finally:
+        release_browser.set()
+        if not process_task.done():
+            process_task.cancel()
+
+    assert "browser thread exploded" in str(publisher.attempt_status(attempt_id)["error_summary"])
+
+    def lease_absent() -> bool:
+        with database.session() as session:
+            return session.get(PublisherBrowserLease, publisher.publisher_name) is None
+
+    await _wait_until(lease_absent)
 
 
 @pytest.mark.asyncio
