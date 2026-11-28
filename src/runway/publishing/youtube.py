@@ -1871,10 +1871,19 @@ class YouTubeBrowserPublisher:
                 # Runway never handles itself) happens before the composer is
                 # touched. Persist it as a session block so the queue stays
                 # paused until a human resolves it and explicitly resumes.
-                self._record_preflight_failure(attempt_id, f"{type(exc).__name__}: {exc}")
+                if not self._record_preflight_failure(
+                    attempt_id,
+                    f"{type(exc).__name__}: {exc}",
+                ):
+                    raise StalePublishAttempt(
+                        f"publish attempt {attempt_id} was claimed before preflight failed"
+                    ) from exc
                 raise
             if not session_status.valid:
-                self._record_preflight_failure(attempt_id, session_status.detail)
+                if not self._record_preflight_failure(attempt_id, session_status.detail):
+                    raise StalePublishAttempt(
+                        f"publish attempt {attempt_id} was claimed before preflight failed"
+                    )
                 raise ValueError(session_status.detail)
             post = self._consume_queued_attempt(attempt_id)
             try:
@@ -2524,12 +2533,12 @@ class YouTubeBrowserPublisher:
                     {"attempt_id": attempt.id, "error": detail[:500]},
                 )
 
-    def _record_preflight_failure(self, attempt_id: int, detail: str) -> None:
+    def _record_preflight_failure(self, attempt_id: int, detail: str) -> bool:
         now = datetime.now(UTC)
         with self.database.session() as session:
             attempt = session.get(PublishAttempt, attempt_id)
             if attempt is None or attempt_status_of(attempt) is not PublishAttemptStatus.QUEUED:
-                return
+                return False
             claimed = self._conditional_attempt_transition(
                 session,
                 attempt_id,
@@ -2539,7 +2548,7 @@ class YouTubeBrowserPublisher:
                 values={"error_summary": detail[:2000]},
             )
             if not claimed:
-                return
+                return False
             self._refresh_attempt(session, attempt)
             audit(
                 session,
@@ -2548,6 +2557,7 @@ class YouTubeBrowserPublisher:
                 attempt.proposal_id,
                 {"attempt_id": attempt.id, "error": detail[:500]},
             )
+        return True
 
     def _consume_confirmation(
         self,

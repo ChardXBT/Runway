@@ -34,6 +34,7 @@ from runway.publishing.youtube import (
     BrowserMutationReceipt,
     BrowserScheduleReceipt,
     PlaywrightYouTubeAdapter,
+    StalePublishAttempt,
     YouTubeBrowserPublisher,
 )
 
@@ -1905,10 +1906,13 @@ async def test_queued_preflight_failure_cannot_overwrite_committed_queue_claim(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     proposal_id = await _scheduled_proposal(database, settings)
+    adapter = FakeYouTubeAdapter()
+    adapter.session_valid = False
+    adapter.session_detail = "fixture session invalid"
     publisher = YouTubeBrowserPublisher(
         database,
         _authorized_settings(settings),
-        FakeYouTubeAdapter(),
+        adapter,
     )
     queued = publisher.queue_attempt(proposal_id)
     attempt_id = int(queued["id"])
@@ -1924,7 +1928,8 @@ async def test_queued_preflight_failure_cannot_overwrite_committed_queue_claim(
     race = _FirstAttemptWriteRace(monkeypatch, attempt_id, claim)
     race.arm()
     try:
-        publisher._record_preflight_failure(attempt_id, "fixture session invalid")
+        with pytest.raises(StalePublishAttempt, match="claimed before preflight failed"):
+            await publisher.process_queued_attempt(attempt_id)
     finally:
         race.disarm()
 
