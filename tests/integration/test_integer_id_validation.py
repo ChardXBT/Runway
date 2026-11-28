@@ -132,6 +132,7 @@ def test_proposal_service_rejects_invalid_ids_before_database_lookup(
         lambda: service.detail(value),
         lambda: service.generation_status(value),
         lambda: service.next_for_review(proposal_id=value),
+        lambda: service.next_for_review(exclude_id=value),
         lambda: service.next_available_slot(exclude_proposal_id=value),
         lambda: service.edit_caption(value, "caption"),
         lambda: service.select_alternative(value, 0),
