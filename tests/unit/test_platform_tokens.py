@@ -10,6 +10,7 @@ from typing import Any
 import pytest
 from cryptography.fernet import Fernet
 
+import runway.platforms.tokens as token_module
 from runway.platforms.base import TokenSet
 from runway.platforms.tokens import TokenStore, TokenStoreError
 
@@ -747,3 +748,162 @@ def test_quarantine_preserves_large_binary_ciphertext_byte_for_byte(tmp_path: Pa
     assert (recovery.quarantine_dir / "token.key").read_bytes() == key
     assert not store.store_path.exists()
     assert not store.key_path.exists()
+
+
+def test_silent_copy_mismatch_aborts_before_active_material_is_removed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    secrets_dir = tmp_path / "secrets"
+    store = TokenStore(secrets_dir)
+    store.store(store.new_token_ref(), _token())
+    original_key = store.key_path.read_bytes()
+    tampered_blob = _tamper_store_blob(store)
+
+    def silently_truncated_copy(source: Any, target: Any, length: int = 0) -> None:
+        target.write(source.read(17))
+
+    monkeypatch.setattr("runway.platforms.tokens.shutil.copyfileobj", silently_truncated_copy)
+
+    with pytest.raises(OSError, match="does not match"):
+        store.quarantine_unreadable()
+
+    assert store.store_path.read_bytes() == tampered_blob
+    assert store.key_path.read_bytes() == original_key
+    assert _quarantine_dirs(secrets_dir) == []
+
+
+def test_pending_copy_uses_binary_flag_when_the_platform_provides_one(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from runway.platforms.tokens import _copy_file_atomically
+
+    fake_binary_flag = 1 << 20
+    monkeypatch.setattr(os, "O_BINARY", fake_binary_flag, raising=False)
+    source = tmp_path / "source.bin"
+    destination = tmp_path / "destination.bin"
+    payload = b"first\nsecond\x00\xff"
+    source.write_bytes(payload)
+    captured_flags: list[int] = []
+    original_open = os.open
+
+    def capture_temp_open(path: str | os.PathLike[str], flags: int, mode: int = 0o777) -> int:
+        if str(path).endswith(".tmp"):
+            captured_flags.append(flags)
+            flags &= ~fake_binary_flag
+        return original_open(path, flags, mode)
+
+    monkeypatch.setattr(os, "open", capture_temp_open)
+
+    _copy_file_atomically(source, destination)
+
+    assert captured_flags
+    assert captured_flags[0] & fake_binary_flag
+    assert destination.read_bytes() == payload
+
+
+def test_quarantine_finalize_failure_keeps_active_material_and_retries(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    secrets_dir = tmp_path / "secrets"
+    store = TokenStore(secrets_dir)
+    store.store(store.new_token_ref(), _token())
+    original_key = store.key_path.read_bytes()
+    tampered_blob = _tamper_store_blob(store)
+    original_replace = os.replace
+    pending_name = ".token-store-recovery-pending"
+
+    def fail_finalize_before_rename(
+        source: str | os.PathLike[str], destination: str | os.PathLike[str]
+    ) -> None:
+        if Path(source).name == pending_name:
+            raise OSError("simulated finalize failure before rename")
+        return original_replace(source, destination)
+
+    monkeypatch.setattr(os, "replace", fail_finalize_before_rename)
+
+    with pytest.raises(OSError, match="finalize failure"):
+        store.quarantine_unreadable()
+
+    assert store.store_path.read_bytes() == tampered_blob
+    assert store.key_path.read_bytes() == original_key
+    assert _quarantine_dirs(secrets_dir) == []
+    pending = secrets_dir / "quarantine" / pending_name
+    assert (pending / "platform-tokens.json").read_bytes() == tampered_blob
+    assert (pending / "token.key").read_bytes() == original_key
+    assert (pending / "recovery.json").is_file()
+
+    monkeypatch.undo()
+    recovery = store.quarantine_unreadable()
+
+    assert recovery is not None
+    assert len(_quarantine_dirs(secrets_dir)) == 1
+    assert not pending.exists()
+
+
+def test_repeated_disasters_survive_timestamp_and_random_suffix_collision(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    secrets_dir = tmp_path / "secrets"
+    store = TokenStore(secrets_dir)
+    first_ref = store.new_token_ref()
+    second_ref = store.new_token_ref()
+    third_ref = store.new_token_ref()
+    store.store(first_ref, _token())
+
+    class FrozenDateTime(datetime):
+        @classmethod
+        def now(cls, tz: Any = None) -> datetime:
+            return datetime(2026, 1, 2, 3, 4, 5, tzinfo=tz)
+
+    suffixes = iter(["deadbeef", "deadbeef", "cafebabe"])
+    monkeypatch.setattr(token_module, "datetime", FrozenDateTime)
+    monkeypatch.setattr(token_module.secrets, "token_hex", lambda _length: next(suffixes))
+
+    first_tampered = _tamper_store_blob(store)
+    store.store(second_ref, TokenSet(access_token="replacement-one"))
+    second_tampered = _tamper_store_blob(store)
+    store.store(third_ref, TokenSet(access_token="replacement-two"))
+
+    quarantined = _quarantine_dirs(secrets_dir)
+    assert len(quarantined) == 2
+    assert {path.name.rsplit("-", 1)[-1] for path in quarantined} == {"deadbeef", "cafebabe"}
+    preserved = {(path / "platform-tokens.json").read_bytes() for path in quarantined}
+    assert preserved == {first_tampered, second_tampered}
+    loaded = store.load(third_ref)
+    assert loaded is not None
+    assert loaded.access_token == "replacement-two"
+
+
+def test_complete_byte_copy_exists_before_first_active_unlink(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    secrets_dir = tmp_path / "secrets"
+    store = TokenStore(secrets_dir)
+    store.store(store.new_token_ref(), _token())
+    original_key = store.key_path.read_bytes()
+    tampered_blob = _tamper_store_blob(store)
+    original_unlink = os.unlink
+    checked_before_unlink = False
+
+    def check_before_unlink(path: str | os.PathLike[str]) -> None:
+        nonlocal checked_before_unlink
+        if Path(path) in {store.key_path, store.store_path} and not checked_before_unlink:
+            quarantined = _quarantine_dirs(secrets_dir)
+            assert len(quarantined) == 1
+            assert (quarantined[0] / "platform-tokens.json").read_bytes() == tampered_blob
+            assert (quarantined[0] / "token.key").read_bytes() == original_key
+            assert (quarantined[0] / "recovery.json").is_file()
+            checked_before_unlink = True
+        original_unlink(path)
+
+    monkeypatch.setattr(os, "unlink", check_before_unlink)
+
+    recovery = store.quarantine_unreadable()
+
+    assert recovery is not None
+    assert checked_before_unlink

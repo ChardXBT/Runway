@@ -39,9 +39,13 @@ def _fsync_directory(path: Path) -> None:
         os.close(fd)
 
 
+def _binary_write_flags() -> int:
+    return os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0)
+
+
 def _write_bytes_atomically(destination: Path, data: bytes) -> None:
     temp_path = destination.with_name(f".{destination.name}.tmp")
-    fd = os.open(temp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    fd = os.open(temp_path, _binary_write_flags(), 0o600)
     try:
         with os.fdopen(fd, "wb") as handle:
             handle.write(data)
@@ -58,7 +62,7 @@ def _write_bytes_atomically(destination: Path, data: bytes) -> None:
 
 def _copy_file_atomically(source: Path, destination: Path) -> None:
     temp_path = destination.with_name(f".{destination.name}.tmp")
-    fd = os.open(temp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    fd = os.open(temp_path, _binary_write_flags(), 0o600)
     try:
         with source.open("rb") as source_handle, os.fdopen(fd, "wb") as target_handle:
             shutil.copyfileobj(source_handle, target_handle, length=_COPY_BUFFER_BYTES)
@@ -71,6 +75,8 @@ def _copy_file_atomically(source: Path, destination: Path) -> None:
         temp_path.unlink(missing_ok=True)
         raise
     _fsync_directory(destination.parent)
+    if not _files_match(source, destination):
+        raise OSError(f"copied file {destination.name} does not match source {source.name}")
 
 
 def _files_match(first: Path, second: Path) -> bool:
