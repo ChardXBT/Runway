@@ -9408,6 +9408,67 @@
           }
         ]
       },
+      "publisher_browser_leases": {
+        "check_constraints": [],
+        "columns": [
+          {
+            "default": null,
+            "name": "acquired_at",
+            "nullable": false,
+            "primary_key": 0,
+            "type": "DATETIME"
+          },
+          {
+            "default": null,
+            "name": "attempt_id",
+            "nullable": true,
+            "primary_key": 0,
+            "type": "INTEGER"
+          },
+          {
+            "default": null,
+            "name": "expires_at_epoch",
+            "nullable": false,
+            "primary_key": 0,
+            "type": "FLOAT"
+          },
+          {
+            "default": null,
+            "name": "heartbeat_at",
+            "nullable": false,
+            "primary_key": 0,
+            "type": "DATETIME"
+          },
+          {
+            "default": null,
+            "name": "owner_token",
+            "nullable": false,
+            "primary_key": 0,
+            "type": "VARCHAR(128)"
+          },
+          {
+            "default": null,
+            "name": "publisher",
+            "nullable": false,
+            "primary_key": 1,
+            "type": "VARCHAR(80)"
+          }
+        ],
+        "foreign_keys": [
+          {
+            "columns": [
+              "attempt_id"
+            ],
+            "ondelete": null,
+            "referred_columns": [
+              "id"
+            ],
+            "referred_table": "publish_attempts"
+          }
+        ],
+        "indexes": [],
+        "unique_constraints": []
+      },
       "raw_post_records": {
         "check_constraints": [],
         "columns": [
@@ -11194,7 +11255,7 @@
     }
   },
   "contract_version": "runway-schema-contract-v1",
-  "fingerprint": "f73abbcb7ac222a98d21dbe42a01d380a116ba38f520f32a371bceb5d3dcf742",
-  "migration": "0013_publish_attempt_live_singleton",
-  "table_count": 66
+  "fingerprint": "d99f7df997e2e5f588f3beb9ef2e14064bdcec3470b4b78b1094d7396c4ef8cd",
+  "migration": "0014_publisher_browser_lease",
+  "table_count": 67
 }

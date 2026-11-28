@@ -10,6 +10,7 @@ import secrets
 import shutil
 import subprocess
 import threading
+import time
 from collections.abc import Callable
 from contextlib import suppress
 from datetime import UTC, date, datetime, timedelta
@@ -20,9 +21,9 @@ from zoneinfo import ZoneInfo
 
 from PIL import Image
 from pydantic import BaseModel, Field
-from sqlalchemy import desc, select, update
+from sqlalchemy import delete, desc, select, update
 from sqlalchemy.engine import CursorResult
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
 from runway.config import Settings
@@ -36,6 +37,7 @@ from runway.db.models import (
     Proposal,
     ProposalEvent,
     PublishAttempt,
+    PublisherBrowserLease,
 )
 from runway.db.repositories import audit, get_channel, publish_attempt_may_be_unsettled
 from runway.domain.enums import ProposalStatus, PublishAttemptStatus
@@ -137,6 +139,9 @@ T = TypeVar("T")
 # in another process (the CLI and the app share the database); older rows are
 # provably leftovers a crash can never finish.
 INTERRUPTED_SUBMISSION_GRACE = timedelta(minutes=15)
+PUBLISHER_BROWSER_LEASE_TTL_SECONDS = 120.0
+PUBLISHER_BROWSER_LEASE_HEARTBEAT_SECONDS = 5.0
+PUBLISHER_BROWSER_LEASE_RETRY_SECONDS = 0.1
 
 
 class YouTubeBrowserAdapter(Protocol):
@@ -1103,6 +1108,77 @@ class PlaywrightYouTubeAdapter:
         raise RuntimeError(f"could not locate a unique visible {label} input")
 
 
+class BrowserPublishingLease:
+    """A heartbeat-owned database lease for the singleton publisher browser."""
+
+    def __init__(
+        self,
+        database: Database,
+        *,
+        publisher: str,
+        owner_token: str,
+        ttl_seconds: float,
+    ) -> None:
+        self.database = database
+        self.publisher = publisher
+        self.owner_token = owner_token
+        self.ttl_seconds = ttl_seconds
+        self._stop = threading.Event()
+        self._thread = threading.Thread(
+            target=self._heartbeat_loop,
+            name=f"runway-publisher-lease-{publisher}",
+            daemon=True,
+        )
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def _heartbeat_loop(self) -> None:
+        while not self._stop.wait(PUBLISHER_BROWSER_LEASE_HEARTBEAT_SECONDS):
+            self._heartbeat_once()
+
+    def _heartbeat_once(self) -> None:
+        try:
+            with self.database.session() as session:
+                result = cast(
+                    CursorResult[Any],
+                    session.execute(
+                        update(PublisherBrowserLease)
+                        .where(
+                            PublisherBrowserLease.publisher == self.publisher,
+                            PublisherBrowserLease.owner_token == self.owner_token,
+                        )
+                        .values(
+                            heartbeat_at=datetime.now(UTC),
+                            expires_at_epoch=time.time() + self.ttl_seconds,
+                        )
+                    ),
+                )
+                if result.rowcount != 1:
+                    self._stop.set()
+        except Exception:
+            # A transient database failure must not release the exclusion early:
+            # the row remains fail-closed until its expiry if heartbeats do not resume.
+            logger.warning("publisher browser lease heartbeat failed", exc_info=True)
+
+    def release(self) -> None:
+        self._stop.set()
+        if self._thread.is_alive():
+            self._thread.join(timeout=PUBLISHER_BROWSER_LEASE_HEARTBEAT_SECONDS + 1)
+        try:
+            with self.database.session() as session:
+                session.execute(
+                    delete(PublisherBrowserLease).where(
+                        PublisherBrowserLease.publisher == self.publisher,
+                        PublisherBrowserLease.owner_token == self.owner_token,
+                    )
+                )
+        except Exception:
+            # Leaving the row to expire is safer than masking the publish outcome or
+            # deleting another owner's replacement lease.
+            logger.warning("publisher browser lease release failed", exc_info=True)
+
+
 class YouTubeBrowserPublisher:
     """Visible-browser publisher for explicit confirmed Lineup actions."""
 
@@ -1118,6 +1194,52 @@ class YouTubeBrowserPublisher:
         self.settings = settings
         self.adapter = adapter or PlaywrightYouTubeAdapter(settings)
         self._confirm_lock = threading.Lock()
+
+    def _acquire_browser_publishing_lease(self, attempt_id: int) -> BrowserPublishingLease:
+        """Wait for and take the database-owned singleton browser lease.
+
+        The publisher primary key makes the database arbiter independent of process
+        identity. Expired rows are removed only by the transaction that inserts their
+        replacement; competing replacements conflict on that primary key, so exactly
+        one owner can believe it holds the browser at a time.
+        """
+        owner_token = secrets.token_urlsafe(48)
+        while True:
+            try:
+                with self.database.session() as session:
+                    session.execute(
+                        delete(PublisherBrowserLease).where(
+                            PublisherBrowserLease.publisher == self.publisher_name,
+                            PublisherBrowserLease.expires_at_epoch <= time.time(),
+                        )
+                    )
+                    now = datetime.now(UTC)
+                    session.add(
+                        PublisherBrowserLease(
+                            publisher=self.publisher_name,
+                            owner_token=owner_token,
+                            attempt_id=attempt_id,
+                            acquired_at=now,
+                            heartbeat_at=now,
+                            expires_at_epoch=(time.time() + PUBLISHER_BROWSER_LEASE_TTL_SECONDS),
+                        )
+                    )
+                    session.flush()
+                break
+            except IntegrityError:
+                time.sleep(PUBLISHER_BROWSER_LEASE_RETRY_SECONDS)
+            except OperationalError as exc:
+                if "locked" not in str(exc).lower():
+                    raise
+                time.sleep(PUBLISHER_BROWSER_LEASE_RETRY_SECONDS)
+        lease = BrowserPublishingLease(
+            self.database,
+            publisher=self.publisher_name,
+            owner_token=owner_token,
+            ttl_seconds=PUBLISHER_BROWSER_LEASE_TTL_SECONDS,
+        )
+        lease.start()
+        return lease
 
     async def validate_session(self) -> PublisherSessionStatus:
         if not self.settings.authorized_browser_ready:
@@ -1468,26 +1590,33 @@ class YouTubeBrowserPublisher:
     ) -> PublishResult:
         validate_database_id(attempt_id, name="attempt_id")
         self._require_enabled()
-        if not self._confirm_lock.acquire(blocking=False):
-            raise ValueError("another YouTube scheduling confirmation is already running")
+        lease = await asyncio.to_thread(
+            self._acquire_browser_publishing_lease,
+            attempt_id,
+        )
         try:
-            post = self._consume_confirmation(
-                attempt_id,
-                confirmation_token=confirmation_token,
-                confirmation_phrase=confirmation_phrase,
-            )
+            if not self._confirm_lock.acquire(blocking=False):
+                raise ValueError("another YouTube scheduling confirmation is already running")
             try:
-                receipt = await self.adapter.schedule(post)
-            except Exception as exc:
-                self._record_failure(attempt_id, str(exc))
-                raise
-            if not receipt.submitted:
-                detail = "publisher adapter returned without a confirmed submission attempt"
-                self._record_failure(attempt_id, detail)
-                raise RuntimeError(detail)
-            return self._record_receipt(attempt_id, receipt)
+                post = self._consume_confirmation(
+                    attempt_id,
+                    confirmation_token=confirmation_token,
+                    confirmation_phrase=confirmation_phrase,
+                )
+                try:
+                    receipt = await self.adapter.schedule(post)
+                except Exception as exc:
+                    self._record_failure(attempt_id, str(exc))
+                    raise
+                if not receipt.submitted:
+                    detail = "publisher adapter returned without a confirmed submission attempt"
+                    self._record_failure(attempt_id, detail)
+                    raise RuntimeError(detail)
+                return self._record_receipt(attempt_id, receipt)
+            finally:
+                self._confirm_lock.release()
         finally:
-            self._confirm_lock.release()
+            lease.release()
 
     def queue_attempt(
         self,
@@ -1777,6 +1906,12 @@ class YouTubeBrowserPublisher:
         try:
             now = datetime.now(UTC)
             stale_before = now - INTERRUPTED_SUBMISSION_GRACE
+            active_lease = session.get(PublisherBrowserLease, self.publisher_name)
+            leased_attempt_id = (
+                active_lease.attempt_id
+                if active_lease is not None and active_lease.expires_at_epoch > time.time()
+                else None
+            )
             attempts = session.scalars(
                 select(PublishAttempt)
                 .where(
@@ -1789,6 +1924,11 @@ class YouTubeBrowserPublisher:
             recovered = 0
             for attempt in attempts:
                 if attempt_status_of(attempt) is not PublishAttemptStatus.SUBMITTING:
+                    continue
+                if leased_attempt_id == attempt.id:
+                    # A fresh cross-process lease heartbeat proves the browser worker is
+                    # still alive even when a slow submission is older than the crash
+                    # recovery grace. Treating it as interrupted would be a false positive.
                     continue
                 proposal = session.get(Proposal, attempt.proposal_id)
                 transition_attempt(
@@ -1834,41 +1974,56 @@ class YouTubeBrowserPublisher:
         """Schedule one explicitly queued Lineup item; callers serialize the queue."""
         validate_database_id(attempt_id, name="attempt_id")
         self._require_enabled()
-        await asyncio.to_thread(self._confirm_lock.acquire)
+        with self.database.session() as session:
+            attempt = session.get(PublishAttempt, attempt_id)
+            if attempt is None:
+                raise LookupError(f"publish attempt {attempt_id} not found")
+            if attempt_status_of(attempt) is not PublishAttemptStatus.QUEUED:
+                raise StalePublishAttempt(
+                    f"publish attempt {attempt_id} was superseded before submission"
+                )
+        lease = await asyncio.to_thread(
+            self._acquire_browser_publishing_lease,
+            attempt_id,
+        )
         try:
-            with self.database.session() as session:
-                attempt = session.get(PublishAttempt, attempt_id)
-                if attempt is None:
-                    raise LookupError(f"publish attempt {attempt_id} not found")
-                if attempt_status_of(attempt) is not PublishAttemptStatus.QUEUED:
-                    raise StalePublishAttempt(
-                        f"publish attempt {attempt_id} was superseded before submission"
-                    )
+            await asyncio.to_thread(self._confirm_lock.acquire)
             try:
-                session_status = await self._validated_adapter_session(source="queue_preflight")
-            except Exception as exc:
-                # A failed session check (including a Google challenge, which
-                # Runway never handles itself) happens before the composer is
-                # touched. Persist it as a session block so the queue stays
-                # paused until a human resolves it and explicitly resumes.
-                self._record_preflight_failure(attempt_id, f"{type(exc).__name__}: {exc}")
-                raise
-            if not session_status.valid:
-                self._record_preflight_failure(attempt_id, session_status.detail)
-                raise ValueError(session_status.detail)
-            post = self._consume_queued_attempt(attempt_id)
-            try:
-                receipt = await self.adapter.schedule(post)
-            except Exception as exc:
-                self._record_failure(attempt_id, str(exc))
-                raise
-            if not receipt.submitted:
-                detail = "publisher adapter returned without a confirmed submission attempt"
-                self._record_failure(attempt_id, detail)
-                raise RuntimeError(detail)
-            return self._record_receipt(attempt_id, receipt)
+                with self.database.session() as session:
+                    attempt = session.get(PublishAttempt, attempt_id)
+                    if attempt is None:
+                        raise LookupError(f"publish attempt {attempt_id} not found")
+                    if attempt_status_of(attempt) is not PublishAttemptStatus.QUEUED:
+                        raise StalePublishAttempt(
+                            f"publish attempt {attempt_id} was superseded before submission"
+                        )
+                try:
+                    session_status = await self._validated_adapter_session(source="queue_preflight")
+                except Exception as exc:
+                    # A failed session check (including a Google challenge, which
+                    # Runway never handles itself) happens before the composer is
+                    # touched. Persist it as a session block so the queue stays
+                    # paused until a human resolves it and explicitly resumes.
+                    self._record_preflight_failure(attempt_id, f"{type(exc).__name__}: {exc}")
+                    raise
+                if not session_status.valid:
+                    self._record_preflight_failure(attempt_id, session_status.detail)
+                    raise ValueError(session_status.detail)
+                post = self._consume_queued_attempt(attempt_id)
+                try:
+                    receipt = await self.adapter.schedule(post)
+                except Exception as exc:
+                    self._record_failure(attempt_id, str(exc))
+                    raise
+                if not receipt.submitted:
+                    detail = "publisher adapter returned without a confirmed submission attempt"
+                    self._record_failure(attempt_id, detail)
+                    raise RuntimeError(detail)
+                return self._record_receipt(attempt_id, receipt)
+            finally:
+                self._confirm_lock.release()
         finally:
-            self._confirm_lock.release()
+            lease.release()
 
     async def update_lineup(
         self,

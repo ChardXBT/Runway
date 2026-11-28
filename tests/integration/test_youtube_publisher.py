@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import multiprocessing
 import threading
+import time
 import traceback
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -22,7 +23,14 @@ from runway.api.proposal_routes import build_proposal_router
 from runway.capture.service import CaptureService
 from runway.config import Settings
 from runway.db.base import Database
-from runway.db.models import AuditEvent, CandidateImage, MediaAsset, Proposal, PublishAttempt
+from runway.db.models import (
+    AuditEvent,
+    CandidateImage,
+    MediaAsset,
+    Proposal,
+    PublishAttempt,
+    PublisherBrowserLease,
+)
 from runway.db.repositories import get_channel
 from runway.discovery.service import DiscoveryService
 from runway.domain.enums import PublishAttemptStatus
@@ -33,6 +41,7 @@ from runway.publishing.internal import InternalPublisher
 from runway.publishing.queue import PublisherQueueCoordinator
 from runway.publishing.youtube import (
     BrowserMutationReceipt,
+    BrowserPublishingLease,
     BrowserScheduleReceipt,
     PlaywrightYouTubeAdapter,
     YouTubeBrowserPublisher,
@@ -187,8 +196,21 @@ def _confirm_attempt_in_independent_process(
         barrier.wait(timeout=15)
         return result
 
+    class BypassedLease:
+        def release(self) -> None:
+            pass
+
+    def bypass_lease(
+        _publisher: YouTubeBrowserPublisher,
+        _attempt_id: int,
+    ) -> BypassedLease:
+        return BypassedLease()
+
     try:
         YouTubeBrowserPublisher._prepared_post = gated_prepared_post  # type: ignore[method-assign]
+        # This fixture isolates the conditional row-claim race that the lease now
+        # prevents in the public path. Both protections are tested independently.
+        YouTubeBrowserPublisher._acquire_browser_publishing_lease = bypass_lease  # type: ignore[method-assign]
         process_settings = Settings(
             data_dir=Path(data_dir),
             discovery_secondary_topics="",
@@ -222,6 +244,102 @@ def _confirm_attempt_in_independent_process(
     except BaseException as exc:  # multiprocessing assertions need the remote failure detail
         results.put(
             {
+                "error": type(exc).__name__,
+                "message": str(exc),
+                "traceback": traceback.format_exc(),
+            }
+        )
+
+
+def _queue_coordinator_in_independent_process(
+    data_dir: str,
+    worker_index: int,
+    attempt_ids: list[int],
+    validation_events: list[Any],
+    browser_started_events: list[Any],
+    first_browser_claimed: Any,
+    release_first_browser: Any,
+    results: Any,
+) -> None:
+    """Run a fresh queue worker exactly as an independent app/CLI process would.
+
+    The first worker to enter its browser adapter blocks there until the parent
+    releases it. If distinct queued attempts are not serialized in the database,
+    the other worker can enter its own browser adapter before that release.
+    """
+    schedule_intervals: list[tuple[float, float]] = []
+
+    class CrossProcessAdapter(FakeYouTubeAdapter):
+        async def validate_session(self) -> PublisherSessionStatus:
+            validation_events[worker_index].set()
+            return await super().validate_session()
+
+        async def schedule(self, post: PreparedPost) -> BrowserScheduleReceipt:
+            self.schedule_calls.append(post)
+            started = time.time()
+            with first_browser_claimed.get_lock():
+                is_first_browser = first_browser_claimed.value == 0
+                first_browser_claimed.value = 1
+            browser_started_events[worker_index].set()
+            if is_first_browser:
+                release_first_browser.wait(timeout=15)
+            finished = time.time()
+            schedule_intervals.append((started, finished))
+            return self.schedule_receipt
+
+    try:
+        process_settings = Settings(
+            data_dir=Path(data_dir),
+            discovery_secondary_topics="",
+            publishing_mode="authorized_browser",
+            publishing_enabled=True,
+            youtube_automation_authorized=True,
+        )
+        process_database = Database(process_settings)
+        try:
+            publisher = YouTubeBrowserPublisher(
+                process_database,
+                process_settings,
+                CrossProcessAdapter(),
+            )
+            coordinator = PublisherQueueCoordinator(publisher)
+            coordinator.start()
+            terminal = {
+                "verified",
+                "submitted_unverified",
+                "failed_before_submission",
+                "invalidated",
+                "superseded",
+                "expired",
+            }
+            statuses: list[str] = []
+            deadline = time.monotonic() + 20
+            while time.monotonic() < deadline:
+                with process_database.session() as session:
+                    statuses = [
+                        str(attempt.status)
+                        for attempt_id in attempt_ids
+                        if (attempt := session.get(PublishAttempt, attempt_id)) is not None
+                    ]
+                if len(statuses) == len(attempt_ids) and all(
+                    status in terminal for status in statuses
+                ):
+                    break
+                time.sleep(0.05)
+            results.put(
+                {
+                    "worker": worker_index,
+                    "schedule_intervals": schedule_intervals,
+                    "terminal_statuses": statuses,
+                    "coordinator": coordinator.status(),
+                }
+            )
+        finally:
+            process_database.engine.dispose()
+    except BaseException as exc:  # multiprocessing assertions need the remote failure detail
+        results.put(
+            {
+                "worker": worker_index,
                 "error": type(exc).__name__,
                 "message": str(exc),
                 "traceback": traceback.format_exc(),
@@ -1086,25 +1204,7 @@ async def test_independent_queue_workers_claim_one_attempt_atomically(
     queued = first.queue_attempt(proposal_id)
     attempt_id = int(queued["id"])
 
-    validate_gate = threading.Barrier(2)
     prepared_gate = threading.Barrier(2)
-
-    async def gated_validate(adapter: FakeYouTubeAdapter) -> PublisherSessionStatus:
-        status = await FakeYouTubeAdapter.validate_session(adapter)
-        validate_gate.wait(timeout=5)
-        return status
-
-    first_validate = first_adapter.validate_session
-    second_validate = second_adapter.validate_session
-
-    async def first_validate_session() -> PublisherSessionStatus:
-        return await gated_validate(first_adapter)
-
-    async def second_validate_session() -> PublisherSessionStatus:
-        return await gated_validate(second_adapter)
-
-    first_adapter.validate_session = first_validate_session  # type: ignore[method-assign]
-    second_adapter.validate_session = second_validate_session  # type: ignore[method-assign]
 
     original_prepared_post = YouTubeBrowserPublisher._prepared_post
 
@@ -1128,11 +1228,15 @@ async def test_independent_queue_workers_claim_one_attempt_atomically(
 
     def worker(index: int, publisher: YouTubeBrowserPublisher) -> None:
         try:
-            result = asyncio.run(publisher.process_queued_attempt(attempt_id))
+            # Exercise the atomic database claim directly. The public processing
+            # path is now serialized by the browser lease before either worker can
+            # reach this race; the conditional UPDATE remains the final guard if a
+            # lease expires or is externally corrupted.
+            result = publisher._consume_queued_attempt(attempt_id)
         except Exception as exc:  # noqa: BLE001
             outcomes.append((index, "error", type(exc).__name__))
         else:
-            outcomes.append((index, "success", result.status))
+            outcomes.append((index, "success", str(result.proposal_id)))
 
     threads = [
         threading.Thread(target=worker, args=(0, first)),
@@ -1146,16 +1250,14 @@ async def test_independent_queue_workers_claim_one_attempt_atomically(
         assert all(not thread.is_alive() for thread in threads)
     finally:
         second_database.engine.dispose()
-        first_adapter.validate_session = first_validate  # type: ignore[method-assign]
-        second_adapter.validate_session = second_validate  # type: ignore[method-assign]
 
     successes = [outcome for outcome in outcomes if outcome[1] == "success"]
     failures = [outcome for outcome in outcomes if outcome[1] == "error"]
     assert len(successes) == 1
-    assert successes[0][2] == "externally_scheduled"
+    assert successes[0][2] == str(proposal_id)
     assert len(failures) == 1
     assert failures[0][2] == "StalePublishAttempt"
-    assert len(first_adapter.schedule_calls) + len(second_adapter.schedule_calls) == 1
+    assert first_adapter.schedule_calls + second_adapter.schedule_calls == []
     with database.session() as session:
         events = session.scalars(
             select(AuditEvent).where(
@@ -1164,6 +1266,222 @@ async def test_independent_queue_workers_claim_one_attempt_atomically(
             )
         ).all()
     assert len(events) == 1
+
+
+@pytest.mark.asyncio
+async def test_independent_queue_workers_serialize_distinct_browser_attempts(
+    database: Database,
+    settings: Settings,
+) -> None:
+    first_id, second_id = await _scheduled_proposal_pair(database, settings)
+    enabled_settings = _authorized_settings(settings)
+    queue_publisher = YouTubeBrowserPublisher(
+        database,
+        enabled_settings,
+        FakeYouTubeAdapter(),
+    )
+    attempts = queue_publisher.queue_attempts([first_id, second_id])
+    attempt_ids = [int(attempt["id"]) for attempt in attempts]
+
+    context = multiprocessing.get_context("spawn")
+    validation_events = [context.Event(), context.Event()]
+    browser_started_events = [context.Event(), context.Event()]
+    first_browser_claimed = context.Value("i", 0)
+    release_first_browser = context.Event()
+    results = context.Queue()
+    processes = [
+        context.Process(
+            target=_queue_coordinator_in_independent_process,
+            args=(
+                str(settings.resolved_data_dir),
+                worker_index,
+                attempt_ids,
+                validation_events,
+                browser_started_events,
+                first_browser_claimed,
+                release_first_browser,
+                results,
+            ),
+            daemon=True,
+        )
+        for worker_index in range(2)
+    ]
+
+    for process in processes:
+        process.start()
+    try:
+        winner_index: int | None = None
+        deadline = time.monotonic() + 10
+        while winner_index is None and time.monotonic() < deadline:
+            if browser_started_events[0].is_set():
+                winner_index = 0
+            elif browser_started_events[1].is_set():
+                winner_index = 1
+            else:
+                await asyncio.sleep(0.01)
+        assert winner_index is not None, "neither independent worker reached the browser"
+        loser_index = 1 - winner_index
+
+        # While the winner is still inside its first browser schedule, the loser
+        # must still be waiting before its browser validation/schedule path. In
+        # particular it must not claim the second queued row and open a parallel
+        # browser merely because its database/publisher objects are independent.
+        await asyncio.to_thread(validation_events[loser_index].wait, 0.5)
+        assert not validation_events[loser_index].is_set()
+        assert not browser_started_events[loser_index].is_set()
+        with database.session() as session:
+            second_attempt = session.get(PublishAttempt, attempt_ids[1])
+            assert second_attempt is not None
+            assert second_attempt.status == "queued"
+    finally:
+        release_first_browser.set()
+
+    for process in processes:
+        process.join(30)
+    for process in processes:
+        if process.is_alive():
+            process.terminate()
+            process.join(5)
+
+    outcomes = [results.get(timeout=2) for _ in range(2)]
+    errors = [outcome for outcome in outcomes if "error" in outcome]
+    assert not errors, errors
+    intervals = sorted(
+        interval for outcome in outcomes for interval in outcome["schedule_intervals"]
+    )
+    assert len(intervals) == 2, outcomes
+    assert intervals[1][0] >= intervals[0][1], intervals
+    for outcome in outcomes:
+        assert outcome["terminal_statuses"] == ["verified", "verified"]
+
+
+@pytest.mark.asyncio
+async def test_active_browser_lease_is_exclusive_until_owner_releases(
+    database: Database,
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    proposal_id = await _scheduled_proposal(database, settings)
+    monkeypatch.setattr(youtube_module, "PUBLISHER_BROWSER_LEASE_RETRY_SECONDS", 0.01)
+    enabled_settings = _authorized_settings(settings)
+    first_publisher = YouTubeBrowserPublisher(
+        database,
+        enabled_settings,
+        FakeYouTubeAdapter(),
+    )
+    queued = first_publisher.queue_attempt(proposal_id)
+    attempt_id = int(queued["id"])
+    first_lease = first_publisher._acquire_browser_publishing_lease(attempt_id)
+    second_database = Database(settings)
+    second_publisher = YouTubeBrowserPublisher(
+        second_database,
+        enabled_settings,
+        FakeYouTubeAdapter(),
+    )
+    acquired: list[BrowserPublishingLease] = []
+
+    def wait_for_lease() -> None:
+        acquired.append(second_publisher._acquire_browser_publishing_lease(attempt_id))
+
+    waiter = threading.Thread(target=wait_for_lease, daemon=True)
+    try:
+        waiter.start()
+        await asyncio.sleep(0.2)
+        assert acquired == []
+
+        first_lease.release()
+        await asyncio.to_thread(waiter.join, 5)
+        assert not waiter.is_alive()
+        assert len(acquired) == 1
+    finally:
+        if acquired:
+            acquired[0].release()
+        elif waiter.is_alive():
+            first_lease.release()
+        second_database.engine.dispose()
+
+    with database.session() as session:
+        assert session.get(PublisherBrowserLease, first_publisher.publisher_name) is None
+
+
+@pytest.mark.asyncio
+async def test_expired_browser_lease_is_reclaimed_without_copying_crash_state(
+    database: Database,
+    settings: Settings,
+) -> None:
+    proposal_id = await _scheduled_proposal(database, settings)
+    enabled_settings = _authorized_settings(settings)
+    publisher = YouTubeBrowserPublisher(database, enabled_settings, FakeYouTubeAdapter())
+    queued = publisher.queue_attempt(proposal_id)
+    attempt_id = int(queued["id"])
+    now = datetime.now(UTC)
+    with database.session() as session:
+        session.add(
+            PublisherBrowserLease(
+                publisher=publisher.publisher_name,
+                owner_token="crashed-owner",
+                attempt_id=attempt_id,
+                acquired_at=now - timedelta(minutes=10),
+                heartbeat_at=now - timedelta(minutes=10),
+                expires_at_epoch=time.time() - 1,
+            )
+        )
+
+    lease = publisher._acquire_browser_publishing_lease(attempt_id)
+    try:
+        with database.session() as session:
+            row = session.get(PublisherBrowserLease, publisher.publisher_name)
+            assert row is not None
+            assert row.owner_token != "crashed-owner"
+            assert row.attempt_id == attempt_id
+            assert row.expires_at_epoch > time.time()
+    finally:
+        lease.release()
+
+    with database.session() as session:
+        assert session.get(PublisherBrowserLease, publisher.publisher_name) is None
+
+
+@pytest.mark.asyncio
+async def test_live_browser_lease_keeps_slow_submission_out_of_crash_recovery(
+    database: Database,
+    settings: Settings,
+) -> None:
+    proposal_id = await _scheduled_proposal(database, settings)
+    publisher = YouTubeBrowserPublisher(
+        database,
+        _authorized_settings(settings),
+        FakeYouTubeAdapter(),
+    )
+    queued = publisher.queue_attempt(proposal_id)
+    attempt_id = int(queued["id"])
+    _simulate_crash_mid_submit(database, attempt_id, proposal_id)
+    now = datetime.now(UTC)
+    with database.session() as session:
+        session.add(
+            PublisherBrowserLease(
+                publisher=publisher.publisher_name,
+                owner_token="live-owner",
+                attempt_id=attempt_id,
+                acquired_at=now - timedelta(minutes=20),
+                heartbeat_at=now,
+                expires_at_epoch=time.time() + 60,
+            )
+        )
+
+    other_database = Database(settings)
+    try:
+        other = YouTubeBrowserPublisher(
+            other_database,
+            _authorized_settings(settings),
+            FakeYouTubeAdapter(),
+        )
+        with database.session() as session:
+            assert other.recover_interrupted_attempts(session) == 0
+    finally:
+        other_database.engine.dispose()
+
+    assert publisher.attempt_status(attempt_id)["status"] == "submitting"
 
 
 @pytest.mark.asyncio
@@ -2005,7 +2323,14 @@ class _CrossProcessRecoveryAdapter(FakeYouTubeAdapter):
             )
             assert attempt is not None
             attempt.submitted_at = datetime.now(UTC) - timedelta(minutes=30)
-        # A second publisher instance has its own lock, like the CLI process.
+        # A second publisher instance has its own lock, like the CLI process. Remove
+        # the live lease first: while that lease is fresh, recovery correctly refuses
+        # to touch the still-running submission. The late-outcome guard still has to
+        # keep evidence if the lease itself is lost or externally corrupted.
+        with self.database.session() as session:
+            lease = session.get(PublisherBrowserLease, YouTubeBrowserPublisher.publisher_name)
+            assert lease is not None
+            session.delete(lease)
         other = YouTubeBrowserPublisher(self.database, self.settings, FakeYouTubeAdapter())
         with self.database.session() as session:
             assert other.recover_interrupted_attempts(session) == 1
