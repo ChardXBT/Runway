@@ -14,6 +14,7 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -358,6 +359,20 @@ class PublishAttempt(Base):
             "proposal_id",
             "publisher",
             "id",
+        ),
+        Index(
+            "uq_publish_attempts_live_proposal_publisher",
+            "proposal_id",
+            "publisher",
+            unique=True,
+            sqlite_where=text(
+                "(status IN ('prepared', 'queued') AND submitted_at IS NULL "
+                "AND completed_at IS NULL) OR "
+                "(status = 'submitting' AND submitted_at IS NOT NULL "
+                "AND completed_at IS NULL) OR "
+                "(status = 'blocked_session' AND submitted_at IS NULL "
+                "AND completed_at IS NOT NULL)"
+            ),
         ),
     )
 
