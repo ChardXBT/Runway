@@ -256,6 +256,7 @@ def _queue_coordinator_in_independent_process(
     worker_index: int,
     attempt_ids: list[int],
     validation_events: list[Any],
+    lease_attempt_events: list[Any],
     browser_started_events: list[Any],
     first_browser_claimed: Any,
     release_first_browser: Any,
@@ -288,6 +289,16 @@ def _queue_coordinator_in_independent_process(
             return self.schedule_receipt
 
     try:
+        original_acquire = YouTubeBrowserPublisher._acquire_browser_publishing_lease
+
+        def witnessed_acquire(
+            publisher: YouTubeBrowserPublisher,
+            attempt_id: int,
+        ) -> BrowserPublishingLease:
+            lease_attempt_events[worker_index].set()
+            return original_acquire(publisher, attempt_id)
+
+        YouTubeBrowserPublisher._acquire_browser_publishing_lease = witnessed_acquire  # type: ignore[method-assign]
         process_settings = Settings(
             data_dir=Path(data_dir),
             discovery_secondary_topics="",
@@ -1285,6 +1296,7 @@ async def test_independent_queue_workers_serialize_distinct_browser_attempts(
 
     context = multiprocessing.get_context("spawn")
     validation_events = [context.Event(), context.Event()]
+    lease_attempt_events = [context.Event(), context.Event()]
     browser_started_events = [context.Event(), context.Event()]
     first_browser_claimed = context.Value("i", 0)
     release_first_browser = context.Event()
@@ -1297,6 +1309,7 @@ async def test_independent_queue_workers_serialize_distinct_browser_attempts(
                 worker_index,
                 attempt_ids,
                 validation_events,
+                lease_attempt_events,
                 browser_started_events,
                 first_browser_claimed,
                 release_first_browser,
@@ -1322,11 +1335,16 @@ async def test_independent_queue_workers_serialize_distinct_browser_attempts(
         assert winner_index is not None, "neither independent worker reached the browser"
         loser_index = 1 - winner_index
 
-        # While the winner is still inside its first browser schedule, the loser
-        # must still be waiting before its browser validation/schedule path. In
-        # particular it must not claim the second queued row and open a parallel
-        # browser merely because its database/publisher objects are independent.
-        await asyncio.to_thread(validation_events[loser_index].wait, 0.5)
+        # The loser must reach the database lease and wait there while the winner
+        # is still inside its first browser schedule. In particular it must not
+        # claim the second queued row and open a parallel browser merely because
+        # its database/publisher objects are independent.
+        loser_reached_lease = await asyncio.to_thread(
+            lease_attempt_events[loser_index].wait,
+            5,
+        )
+        assert loser_reached_lease
+        await asyncio.sleep(0.2)
         assert not validation_events[loser_index].is_set()
         assert not browser_started_events[loser_index].is_set()
         with database.session() as session:
