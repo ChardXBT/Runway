@@ -5,6 +5,7 @@ import threading
 import traceback
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import pytest
 from cryptography.fernet import Fernet
@@ -423,9 +424,11 @@ def test_concurrent_store_access_recovers_once_and_preserves_all_replacements(
         assert loaded.access_token == f"replacement-{index}"
 
 
-def test_partial_quarantine_move_failure_rolls_back_active_material(
+@pytest.mark.parametrize("failed_filename", ["platform-tokens.json", "token.key"])
+def test_partial_quarantine_copy_failure_keeps_active_material_in_place(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    failed_filename: str,
 ) -> None:
     secrets_dir = tmp_path / "secrets"
     store = TokenStore(secrets_dir)
@@ -434,22 +437,33 @@ def test_partial_quarantine_move_failure_rolls_back_active_material(
     tampered_blob = _tamper_store_blob(store)
     original_replace = os.replace
 
-    def fail_key_move(source, destination):
-        if Path(source) == store.key_path and Path(destination).name == "token.key":
-            raise OSError("simulated key move failure")
+    def fail_copy_finalize(
+        source: str | os.PathLike[str], destination: str | os.PathLike[str]
+    ) -> None:
+        destination_path = Path(destination)
+        if (
+            destination_path.parent.name == ".token-store-recovery-pending"
+            and destination_path.name == failed_filename
+        ):
+            raise OSError(f"simulated {failed_filename} copy failure")
         return original_replace(source, destination)
 
-    monkeypatch.setattr(os, "replace", fail_key_move)
+    monkeypatch.setattr(os, "replace", fail_copy_finalize)
 
-    with pytest.raises(OSError, match="simulated key move failure"):
+    with pytest.raises(OSError, match="copy failure"):
         store.quarantine_unreadable()
 
     assert store.store_path.read_bytes() == tampered_blob
     assert store.key_path.read_bytes() == original_key
     assert _quarantine_dirs(secrets_dir) == []
 
+    monkeypatch.undo()
+    recovery = store.quarantine_unreadable()
+    assert recovery is not None
+    assert len(_quarantine_dirs(secrets_dir)) == 1
 
-def test_quarantine_manifest_failure_rolls_back_active_material(
+
+def test_quarantine_manifest_failure_keeps_active_material_in_place(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -460,7 +474,9 @@ def test_quarantine_manifest_failure_rolls_back_active_material(
     tampered_blob = _tamper_store_blob(store)
     original_replace = os.replace
 
-    def fail_manifest_move(source, destination):
+    def fail_manifest_move(
+        source: str | os.PathLike[str], destination: str | os.PathLike[str]
+    ) -> None:
         if Path(destination).name == "recovery.json":
             raise OSError("simulated manifest move failure")
         return original_replace(source, destination)
@@ -531,6 +547,7 @@ def test_empty_store_blob_is_treated_as_unreadable_and_quarantined(tmp_path: Pat
     assert store.load(replacement_ref) is not None
 
 
+@pytest.mark.parametrize("retry_with_store_write", [False, True])
 @pytest.mark.parametrize(
     "crash_point",
     [
@@ -546,6 +563,7 @@ def test_crash_after_each_ordered_quarantine_operation_retries_without_duplicate
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     crash_point: str,
+    retry_with_store_write: bool,
 ) -> None:
     secrets_dir = tmp_path / "secrets"
     store = TokenStore(secrets_dir)
@@ -620,8 +638,16 @@ def test_crash_after_each_ordered_quarantine_operation_retries_without_duplicate
 
     monkeypatch.undo()
     restarted = TokenStore(secrets_dir)
-    for _ in range(2):
+    if retry_with_store_write:
+        replacement_ref = restarted.new_token_ref()
+        restarted.store(replacement_ref, TokenSet(access_token="replacement-after-crash"))
+        replacement = restarted.load(replacement_ref)
+        assert replacement is not None
+        assert replacement.access_token == "replacement-after-crash"
         restarted.quarantine_unreadable()
+    else:
+        for _ in range(2):
+            restarted.quarantine_unreadable()
 
     quarantined = _quarantine_dirs(secrets_dir)
     assert len(quarantined) == 1
@@ -629,8 +655,43 @@ def test_crash_after_each_ordered_quarantine_operation_retries_without_duplicate
     assert (quarantined[0] / "token.key").read_bytes() == original_key
     assert (quarantined[0] / "recovery.json").is_file()
     assert not (secrets_dir / "quarantine" / pending_name).exists()
-    assert not store.store_path.exists()
-    assert not store.key_path.exists()
+    if retry_with_store_write:
+        assert store.store_path.is_file()
+        assert store.key_path.is_file()
+    else:
+        assert not store.store_path.exists()
+        assert not store.key_path.exists()
+
+
+def test_interrupted_quarantine_copy_write_keeps_active_material_and_retries(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    secrets_dir = tmp_path / "secrets"
+    store = TokenStore(secrets_dir)
+    store.store(store.new_token_ref(), _token())
+    original_key = store.key_path.read_bytes()
+    tampered_blob = _tamper_store_blob(store)
+
+    def partial_copy(source: Any, target: Any, length: int = 0) -> None:
+        target.write(source.read(17))
+        raise OSError("simulated copy write failure")
+
+    monkeypatch.setattr("runway.platforms.tokens.shutil.copyfileobj", partial_copy)
+
+    with pytest.raises(OSError, match="copy write failure"):
+        store.quarantine_unreadable()
+
+    assert store.store_path.read_bytes() == tampered_blob
+    assert store.key_path.read_bytes() == original_key
+    assert _quarantine_dirs(secrets_dir) == []
+
+    monkeypatch.undo()
+    recovery = store.quarantine_unreadable()
+    assert recovery is not None
+    assert (recovery.quarantine_dir / "platform-tokens.json").read_bytes() == tampered_blob
+    assert (recovery.quarantine_dir / "token.key").read_bytes() == original_key
+    assert len(_quarantine_dirs(secrets_dir)) == 1
 
 
 def test_quarantine_preserves_large_binary_ciphertext_byte_for_byte(tmp_path: Path) -> None:
