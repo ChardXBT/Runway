@@ -41,6 +41,7 @@ from runway.domain.enums import ProposalStatus, PublishAttemptStatus
 from runway.domain.state_machine import (
     ATTEMPT_ACTIVE_STATUSES,
     ATTEMPT_PRE_SUBMISSION_STATUSES,
+    attempt_blocks_new_work,
     attempt_status_of,
     require_attempt_transition,
     require_transition,
@@ -1673,19 +1674,22 @@ class YouTubeBrowserPublisher:
                 if attempt_status_of(attempt) is not PublishAttemptStatus.BLOCKED_SESSION:
                     continue
                 proposal = session.get(Proposal, attempt.proposal_id)
-                latest_attempt_id = session.scalar(
-                    select(PublishAttempt.id)
-                    .where(
+                newer_attempts = session.scalars(
+                    select(PublishAttempt).where(
                         PublishAttempt.proposal_id == attempt.proposal_id,
                         PublishAttempt.publisher == self.publisher_name,
+                        PublishAttempt.id > attempt.id,
                     )
-                    .order_by(desc(PublishAttempt.id))
-                    .limit(1)
+                ).all()
+                # Terminal legacy duplicates are history, not active retry work;
+                # only a newer unfinished or corrupt row keeps the resume closed.
+                newer_blocking_work = any(
+                    attempt_blocks_new_work(newer_attempt) for newer_attempt in newer_attempts
                 )
                 if (
                     proposal is None
                     or proposal.status != ProposalStatus.INTERNALLY_SCHEDULED.value
-                    or latest_attempt_id != attempt.id
+                    or newer_blocking_work
                 ):
                     continue
                 transition_attempt(attempt, PublishAttemptStatus.QUEUED, now=now)

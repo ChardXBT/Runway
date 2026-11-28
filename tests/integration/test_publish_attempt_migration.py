@@ -110,6 +110,21 @@ def test_0013_migration_deduplicates_live_rows_and_enforces_singleton_index(
             submitted=True,
         )
         mixed_queued = _insert_attempt(connection, proposal_id=3, status="queued", token="f")
+        prepared_first = _insert_attempt(connection, proposal_id=4, status="prepared", token="h")
+        prepared_second = _insert_attempt(connection, proposal_id=4, status="prepared", token="i")
+        blocked_canonical = _insert_attempt(
+            connection,
+            proposal_id=5,
+            status="blocked_session",
+            token="j",
+            completed=True,
+        )
+        blocked_newer_queued = _insert_attempt(
+            connection,
+            proposal_id=5,
+            status="queued",
+            token="k",
+        )
         other_publisher = _insert_attempt(
             connection,
             proposal_id=1,
@@ -142,6 +157,19 @@ def test_0013_migration_deduplicates_live_rows_and_enforces_singleton_index(
     assert by_id[mixed_submitting]["status"] == "submitting"
     assert by_id[mixed_submitting]["completed_at"] is None
     assert by_id[mixed_queued]["status"] == "superseded"
+
+    proposal_four = _attempt_rows(engine, 4)
+    by_id = {int(row["id"]): row for row in proposal_four}
+    assert by_id[prepared_first]["status"] == "superseded"
+    assert by_id[prepared_second]["status"] == "prepared"
+    assert by_id[prepared_second]["completed_at"] is None
+
+    proposal_five = _attempt_rows(engine, 5)
+    by_id = {int(row["id"]): row for row in proposal_five}
+    assert by_id[blocked_canonical]["status"] == "blocked_session"
+    assert by_id[blocked_canonical]["completed_at"] is not None
+    assert by_id[blocked_newer_queued]["status"] == "superseded"
+    assert by_id[blocked_newer_queued]["completed_at"] is not None
 
     other_rows = _attempt_rows(engine, 1, publisher="other-publisher")
     assert [int(row["id"]) for row in other_rows] == [other_publisher]

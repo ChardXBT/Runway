@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import threading
 
-from sqlalchemy import func, select
+from sqlalchemy import select
 
 from runway.db.models import Proposal, PublishAttempt
 from runway.domain.enums import ProposalStatus, PublishAttemptStatus
@@ -153,32 +153,24 @@ class PublisherQueueCoordinator:
                 attempt_status_of(attempt) is PublishAttemptStatus.QUEUED
                 for attempt in active_attempts
             )
-            latest_ids = (
-                select(
-                    PublishAttempt.proposal_id.label("proposal_id"),
-                    func.max(PublishAttempt.id).label("attempt_id"),
-                )
-                .where(
-                    PublishAttempt.publisher == self.publisher.publisher_name,
-                )
-                .group_by(PublishAttempt.proposal_id)
-                .subquery()
+            blocked = next(
+                (
+                    attempt
+                    for attempt in session.scalars(
+                        select(PublishAttempt)
+                        .join(Proposal, Proposal.id == PublishAttempt.proposal_id)
+                        .where(
+                            PublishAttempt.publisher == self.publisher.publisher_name,
+                            PublishAttempt.status == PublishAttemptStatus.BLOCKED_SESSION.value,
+                            Proposal.status == ProposalStatus.INTERNALLY_SCHEDULED.value,
+                        )
+                        .order_by(PublishAttempt.id.desc())
+                    ).all()
+                    if attempt_status_of(attempt) is PublishAttemptStatus.BLOCKED_SESSION
+                ),
+                None,
             )
-            blocked = session.scalar(
-                select(PublishAttempt)
-                .join(latest_ids, PublishAttempt.id == latest_ids.c.attempt_id)
-                .join(Proposal, Proposal.id == PublishAttempt.proposal_id)
-                .where(
-                    PublishAttempt.status == PublishAttemptStatus.BLOCKED_SESSION.value,
-                    Proposal.status == ProposalStatus.INTERNALLY_SCHEDULED.value,
-                )
-                .order_by(PublishAttempt.id.desc())
-                .limit(1)
-            )
-            if (
-                blocked is not None
-                and attempt_status_of(blocked) is PublishAttemptStatus.BLOCKED_SESSION
-            ):
+            if blocked is not None:
                 return (
                     int(value or 0),
                     (

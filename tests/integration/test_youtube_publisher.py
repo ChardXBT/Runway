@@ -705,6 +705,86 @@ async def test_blocked_session_attempt_can_resume_without_duplicate_submission(
 
 
 @pytest.mark.asyncio
+async def test_legacy_terminal_duplicate_does_not_hide_or_freeze_blocked_session(
+    database: Database,
+    settings: Settings,
+) -> None:
+    proposal_id = await _scheduled_proposal(database, settings)
+    adapter = FakeYouTubeAdapter()
+    publisher = YouTubeBrowserPublisher(database, _authorized_settings(settings), adapter)
+    queued = publisher.queue_attempt(proposal_id)
+    now = datetime.now(UTC)
+    with database.session() as session:
+        blocked = session.get(PublishAttempt, int(queued["id"]))
+        assert blocked is not None
+        blocked.status = "blocked_session"
+        blocked.completed_at = now
+        blocked.error_summary = "session invalid"
+        session.add(
+            PublishAttempt(
+                proposal_id=proposal_id,
+                publisher=publisher.publisher_name,
+                status="invalidated",
+                confirmation_token_hash="f" * 64,
+                payload_hash="e" * 64,
+                planned_publish_at="2030-01-01T10:00:00-05:00",
+                expires_at=now + timedelta(days=1),
+                completed_at=now,
+            )
+        )
+
+    coordinator = PublisherQueueCoordinator(publisher)
+    status = coordinator.status()
+
+    assert status["paused"] is True
+    assert status["paused_reason"] == "session invalid"
+    assert publisher.requeue_blocked_session_attempts() == 1
+    assert publisher.attempt_status(int(queued["id"]))["status"] == "queued"
+
+    result = await publisher.process_queued_attempt(int(queued["id"]))
+
+    assert result.status == "externally_scheduled"
+    assert len(adapter.schedule_calls) == 1
+    assert publisher.attempt_status(int(queued["id"]))["status"] == "verified"
+
+
+@pytest.mark.asyncio
+async def test_newer_unknown_attempt_keeps_blocked_session_fail_closed(
+    database: Database,
+    settings: Settings,
+) -> None:
+    proposal_id = await _scheduled_proposal(database, settings)
+    publisher = YouTubeBrowserPublisher(
+        database, _authorized_settings(settings), FakeYouTubeAdapter()
+    )
+    queued = publisher.queue_attempt(proposal_id)
+    now = datetime.now(UTC)
+    with database.session() as session:
+        blocked = session.get(PublishAttempt, int(queued["id"]))
+        assert blocked is not None
+        blocked.status = "blocked_session"
+        blocked.completed_at = now
+        blocked.error_summary = "session invalid"
+        session.add(
+            PublishAttempt(
+                proposal_id=proposal_id,
+                publisher=publisher.publisher_name,
+                # A queued row with completed_at violates the lifecycle
+                # invariants, so it resolves to UNKNOWN outside the partial index.
+                status="queued",
+                confirmation_token_hash="f" * 64,
+                payload_hash="e" * 64,
+                planned_publish_at="2030-01-01T10:00:00-05:00",
+                expires_at=now + timedelta(days=1),
+                completed_at=now,
+            )
+        )
+
+    assert publisher.requeue_blocked_session_attempts() == 0
+    assert publisher.attempt_status(int(queued["id"]))["status"] == "blocked_session"
+
+
+@pytest.mark.asyncio
 async def test_independent_queue_workers_claim_one_attempt_atomically(
     database: Database,
     settings: Settings,
