@@ -220,10 +220,14 @@ def response_sensitive_values(response: httpx.Response) -> list[str]:
     for key, value in request.url.params.multi_items():
         if key in _CREDENTIAL_PARAM_NAMES:
             values.append(value)
+    try:
+        content = request.content
+    except (httpx.RequestError, RuntimeError):
+        content = b""
     content_type = request.headers.get("content-type", "")
-    if "application/x-www-form-urlencoded" in content_type or _looks_like_form(request.content):
+    if "application/x-www-form-urlencoded" in content_type or _looks_like_form(content):
         try:
-            form = httpx.QueryParams(request.content.decode("utf-8", errors="replace"))
+            form = httpx.QueryParams(content.decode("utf-8", errors="replace"))
         except (ValueError, UnicodeDecodeError):
             form = httpx.QueryParams("")
         for key, value in form.multi_items():
