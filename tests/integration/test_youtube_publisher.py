@@ -3382,6 +3382,68 @@ async def test_manual_verification_after_original_attempt_failure_is_conflicting
 
 
 @pytest.mark.asyncio
+async def test_manual_verification_is_late_when_proposal_leaves_verifiable_state(
+    database: Database,
+    settings: Settings,
+) -> None:
+    proposal_id = await _scheduled_proposal(database, settings)
+    authorized = _authorized_settings(settings)
+    schedule_adapter = FakeYouTubeAdapter()
+    schedule_adapter.schedule_receipt = BrowserScheduleReceipt(
+        submitted=True,
+        verified=False,
+        detail="Original submission may have succeeded; verification was inconclusive.",
+    )
+    publisher = YouTubeBrowserPublisher(database, authorized, schedule_adapter)
+    queued = publisher.queue_attempt(proposal_id)
+    result = await publisher.process_queued_attempt(int(queued["id"]))
+    assert result.status == "publish_unverified"
+
+    adapter = _PausedVerifyAdapter()
+    adapter.verify_receipt = BrowserScheduleReceipt(
+        submitted=True,
+        verified=True,
+        external_id="Ugcorrupt-proposal-state",
+        external_url="https://www.youtube.com/post/Ugcorrupt-proposal-state",
+        screenshot_paths=["corrupt-proposal-state.png"],
+        detail="Manual verification evidence arrived after local state corruption.",
+    )
+    verification_publisher = YouTubeBrowserPublisher(database, authorized, adapter)
+    verification_task = asyncio.create_task(
+        verification_publisher.verify_scheduled_post(proposal_id)
+    )
+    await asyncio.wait_for(adapter.verify_started.wait(), timeout=5)
+    with database.session() as session:
+        proposal = session.get(Proposal, proposal_id)
+        assert proposal is not None
+        proposal.status = "cancelled"
+
+    adapter.release_verification.set()
+    verification = await verification_task
+
+    assert verification.verified is True
+    assert verification.status == "cancelled"
+    assert "stale" in verification.detail
+    with database.session() as session:
+        proposal = session.get(Proposal, proposal_id)
+        assert proposal is not None
+        assert proposal.status == "cancelled"
+        assert proposal.external_post_id is None
+        assert proposal.external_post_url is None
+        assert proposal.scheduled_verified_at is None
+        evidence_events = session.scalars(
+            select(AuditEvent).where(AuditEvent.event_type == "youtube_late_verification")
+        ).all()
+        assert len(evidence_events) == 1
+        details = json.loads(evidence_events[0].details_json)
+        assert details["stale_reason"] == "proposal_state_not_verifiable"
+        verified_events = session.scalars(
+            select(AuditEvent).where(AuditEvent.event_type == "youtube_schedule_verified")
+        ).all()
+        assert verified_events == []
+
+
+@pytest.mark.asyncio
 async def test_manual_verification_payload_mismatch_is_late_even_without_replacement(
     database: Database,
     settings: Settings,

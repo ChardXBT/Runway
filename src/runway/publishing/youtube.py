@@ -156,6 +156,13 @@ VERIFIABLE_ATTEMPT_STATUSES = frozenset(
         PublishAttemptStatus.VERIFIED,
     }
 )
+VERIFIABLE_PROPOSAL_STATUSES = frozenset(
+    {
+        ProposalStatus.PUBLISHING.value,
+        ProposalStatus.PUBLISH_UNVERIFIED.value,
+        ProposalStatus.EXTERNALLY_SCHEDULED.value,
+    }
+)
 
 
 class YouTubeBrowserAdapter(Protocol):
@@ -2321,6 +2328,8 @@ class YouTubeBrowserPublisher:
                 stale_reason = "attempt_state_unknown"
             elif attempt_status_of(current_attempt) not in VERIFIABLE_ATTEMPT_STATUSES:
                 stale_reason = "attempt_state_not_verifiable"
+            elif proposal.status not in VERIFIABLE_PROPOSAL_STATUSES:
+                stale_reason = "proposal_state_not_verifiable"
 
             if stale_reason is not None:
                 current_attempt_id = current_attempt.id if current_attempt is not None else None
@@ -2554,11 +2563,7 @@ class YouTubeBrowserPublisher:
         current before the external wait began.
         """
         validate_database_id(proposal_id, name="proposal_id")
-        allowed_statuses = {
-            ProposalStatus.PUBLISHING.value,
-            ProposalStatus.PUBLISH_UNVERIFIED.value,
-            ProposalStatus.EXTERNALLY_SCHEDULED.value,
-        }
+        allowed_statuses = VERIFIABLE_PROPOSAL_STATUSES
         verifiable_attempt_states = VERIFIABLE_ATTEMPT_STATUSES
         with self.database.session() as session:
             proposal = session.get(Proposal, proposal_id)
