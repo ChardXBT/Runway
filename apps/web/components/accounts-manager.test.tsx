@@ -178,7 +178,11 @@ describe("AccountsManager", () => {
 
   it("requires a second click to disconnect", async () => {
     fetchMock.mockResolvedValueOnce(
-      jsonResponse({ account_id: 7, status: "disconnected" }),
+      jsonResponse({
+        account_id: 7,
+        status: "disconnected",
+        provider_revocation: "unsupported",
+      }),
     );
     render(<AccountsManager data={baseData} connected={null} errorCode={null} />);
     const button = screen.getByRole("button", { name: "Disconnect" });
@@ -190,7 +194,7 @@ describe("AccountsManager", () => {
     await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
     expect(fetchMock.mock.calls[0][0]).toContain("/accounts/7/disconnect");
     await waitFor(() =>
-      expect(screen.getByText(/Account disconnected/)).toBeInTheDocument(),
+      expect(screen.getByText(/Provider revocation is not supported/)).toBeInTheDocument(),
     );
   });
 

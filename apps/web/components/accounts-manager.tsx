@@ -365,17 +365,29 @@ function AccountCard({
     setBusy("disconnect");
     setMessage(null);
     try {
-      await postJson(
+      const payload = await postJson(
         `/api/platforms/accounts/${account.id}/disconnect`,
         { confirmed: true },
-        (value): value is { account_id: number } =>
+        (value): value is { account_id: number; provider_revocation?: string } =>
           typeof value === "object" &&
           value !== null &&
           typeof (value as { account_id?: unknown }).account_id === "number",
         "Could not disconnect the account.",
       );
-      setMessageTone("status-tone-success");
-      setMessage("Account disconnected. Historical content was kept.");
+      const revocationDetail =
+        payload.provider_revocation === "revoked"
+          ? "Provider access was revoked."
+          : payload.provider_revocation === "unsupported"
+            ? "Provider revocation is not supported; local access was removed."
+            : payload.provider_revocation === "failed"
+              ? "Provider revocation failed; local access was removed."
+              : "No provider token was available to revoke; local access was removed.";
+      setMessageTone(
+        payload.provider_revocation === "failed"
+          ? "status-tone-warning"
+          : "status-tone-success",
+      );
+      setMessage(`Account disconnected. Historical content was kept. ${revocationDetail}`);
       onChanged();
     } catch (err) {
       setMessageTone("status-tone-danger");

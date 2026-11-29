@@ -19,7 +19,9 @@ from runway.db.models import (
     ConnectedAccount,
     PlatformContent,
 )
+from runway.platforms.base import ProviderError
 from runway.platforms.capabilities import Platform
+from runway.platforms.mock import MockPlatformProvider
 from runway.platforms.registry import ProviderRegistry
 from runway.platforms.tokens import TokenStore
 from runway.platforms.youtube import YouTubeProvider
@@ -194,6 +196,8 @@ def test_disconnect_deletes_token_and_keeps_content(
             json={"confirmed": True},
         )
         assert response.status_code == 200
+        assert response.json()["provider_revocation"] == "revoked"
+        assert response.json()["local_token_deleted"] is True
 
         store = TokenStore(mock_settings.resolved_data_dir / "secrets")
         assert store.load(token_ref) is None
@@ -209,6 +213,51 @@ def test_disconnect_deletes_token_and_keeps_content(
                 )
             )
             assert kept is not None
+
+
+def test_disconnect_reports_unsupported_provider_revocation(
+    mock_settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(MockPlatformProvider, "supports_revocation", lambda self: False)
+    with TestClient(create_app(mock_settings), base_url="http://127.0.0.1:8000") as client:
+        account = client.get("/api/platforms/accounts").json()[0]
+        response = client.post(
+            f"/api/platforms/accounts/{account['id']}/disconnect",
+            json={"confirmed": True},
+        )
+        assert response.status_code == 200
+        assert response.json()["provider_revocation"] == "unsupported"
+        database: Database = client.app.state.database
+        with database.session() as session:
+            record = session.get(ConnectedAccount, account["id"])
+            assert record is not None
+            assert '"provider_revocation": "unsupported"' in record.metadata_json
+
+
+def test_disconnect_reports_provider_revocation_failure_without_secret_detail(
+    mock_settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail_revoke(self: MockPlatformProvider, token) -> bool:
+        raise ProviderError("provider rejected secret-token-value", status=400)
+
+    monkeypatch.setattr(MockPlatformProvider, "revoke", fail_revoke)
+    with TestClient(create_app(mock_settings), base_url="http://127.0.0.1:8000") as client:
+        account = client.get("/api/platforms/accounts").json()[0]
+        response = client.post(
+            f"/api/platforms/accounts/{account['id']}/disconnect",
+            json={"confirmed": True},
+        )
+        assert response.status_code == 200
+        payload = response.json()
+        assert payload["provider_revocation"] == "failed"
+        assert "secret-token-value" not in str(payload)
+        database: Database = client.app.state.database
+        with database.session() as session:
+            record = session.get(ConnectedAccount, account["id"])
+            assert record is not None
+            assert record.status == "disconnected"
+            assert "secret-token-value" not in record.metadata_json
+            assert '"provider_revocation": "failed"' in record.metadata_json
 
 
 def test_disconnect_requires_confirmation(mock_settings: Settings) -> None:
