@@ -334,6 +334,87 @@ def test_schedule_settings_committing_before_approval_are_used(
     assert (local.hour, local.minute) == (expected_hour, expected_minute)
 
 
+@pytest.mark.parametrize("action", ["approve", "accept"])
+@pytest.mark.parametrize(
+    ("setting_field", "setting_value", "expected_zone", "expected_hour", "expected_minute"),
+    [
+        ("default_post_time", "18:30", "America/Toronto", 18, 30),
+        ("timezone", "America/Vancouver", "America/Vancouver", 10, 0),
+    ],
+)
+def test_schedule_settings_write_is_serialized_with_approval(
+    database: Database,
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+    action: str,
+    setting_field: str,
+    setting_value: str,
+    expected_zone: str,
+    expected_hour: int,
+    expected_minute: int,
+) -> None:
+    proposal_id = _seed_review_proposal(
+        database,
+        settings,
+        suffix=f"settings-write-{action}-{setting_field}",
+        planned_offset_days=51,
+    )
+    settings_paused = threading.Event()
+    finish_settings = threading.Event()
+    import runway.services.settings as settings_module
+
+    original_audit = settings_module.audit
+
+    def paused_audit(*args: object, **kwargs: object) -> object:
+        settings_paused.set()
+        assert finish_settings.wait(timeout=5)
+        return original_audit(*args, **kwargs)
+
+    monkeypatch.setattr(settings_module, "audit", paused_audit)
+    settings_outcome: dict[str, object] = {}
+
+    def update_settings() -> None:
+        try:
+            SettingsService(database, settings).update({setting_field: setting_value})
+        except BaseException as exc:  # pragma: no cover - asserted in the parent thread
+            settings_outcome["error"] = exc
+
+    settings_worker = threading.Thread(target=update_settings)
+    settings_worker.start()
+    assert settings_paused.wait(timeout=5)
+
+    proposals = ProposalService(database, settings)
+    approval_outcome: dict[str, object] = {}
+
+    def decide() -> None:
+        try:
+            if action == "approve":
+                approval_outcome["result"] = proposals.approve(proposal_id)
+            else:
+                approval_outcome["result"] = proposals.accept_to_lineup(
+                    proposal_id,
+                    "Accepted during serialized settings write?",
+                )
+        except BaseException as exc:  # pragma: no cover - asserted in the parent thread
+            approval_outcome["error"] = exc
+
+    approval_worker = threading.Thread(target=decide)
+    approval_worker.start()
+    time.sleep(0.1)
+    finish_settings.set()
+    settings_worker.join(timeout=10)
+    approval_worker.join(timeout=10)
+
+    assert not settings_worker.is_alive()
+    assert not approval_worker.is_alive()
+    assert "error" not in settings_outcome, settings_outcome.get("error")
+    assert "error" not in approval_outcome, approval_outcome.get("error")
+    result = approval_outcome["result"]
+    scheduled = datetime.fromisoformat(str(result["scheduled_publish_at"]))  # type: ignore[index]
+    local = scheduled.astimezone(ZoneInfo(expected_zone))
+    assert (local.hour, local.minute) == (expected_hour, expected_minute)
+
+
 def test_same_instant_is_one_channel_slot_even_with_different_stored_offsets() -> None:
     toronto = ZoneInfo("America/Toronto")
     local = datetime(2026, 11, 20, 10, 0, tzinfo=toronto)
