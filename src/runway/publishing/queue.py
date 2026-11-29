@@ -5,8 +5,8 @@ import threading
 
 from sqlalchemy import select
 
-from runway.db.models import Proposal, PublishAttempt
-from runway.domain.enums import ProposalStatus, PublishAttemptStatus
+from runway.db.models import PublishAttempt
+from runway.domain.enums import PublishAttemptStatus
 from runway.domain.state_machine import ATTEMPT_ACTIVE_STATUSES, attempt_status_of
 from runway.publishing.youtube import StalePublishAttempt, YouTubeBrowserPublisher
 
@@ -153,30 +153,7 @@ class PublisherQueueCoordinator:
                 attempt_status_of(attempt) is PublishAttemptStatus.QUEUED
                 for attempt in active_attempts
             )
-            blocked = next(
-                (
-                    attempt
-                    for attempt in session.scalars(
-                        select(PublishAttempt)
-                        .join(Proposal, Proposal.id == PublishAttempt.proposal_id)
-                        .where(
-                            PublishAttempt.publisher == self.publisher.publisher_name,
-                            PublishAttempt.status == PublishAttemptStatus.BLOCKED_SESSION.value,
-                            Proposal.status == ProposalStatus.INTERNALLY_SCHEDULED.value,
-                        )
-                        .order_by(PublishAttempt.id.desc())
-                    ).all()
-                    if attempt_status_of(attempt) is PublishAttemptStatus.BLOCKED_SESSION
-                ),
-                None,
-            )
-            if blocked is not None:
-                return (
-                    int(value or 0),
-                    (
-                        blocked.error_summary
-                        or "The publisher session needs attention before scheduling can continue."
-                    ),
-                    proposal_ids,
-                )
+            blocked_reason = self.publisher.blocked_session_pause_reason(session)
+            if blocked_reason is not None:
+                return int(value or 0), blocked_reason, proposal_ids
             return int(value or 0), None, proposal_ids
