@@ -19,11 +19,11 @@ from runway.db.models import (
     ConnectedAccount,
     PlatformContent,
 )
-from runway.platforms.base import ProviderError
+from runway.platforms.base import ProviderError, TokenSet
 from runway.platforms.capabilities import Platform
 from runway.platforms.mock import MockPlatformProvider
 from runway.platforms.registry import ProviderRegistry
-from runway.platforms.tokens import TokenStore
+from runway.platforms.tokens import TokenStore, TokenStoreError
 from runway.platforms.youtube import YouTubeProvider
 
 
@@ -258,6 +258,160 @@ def test_disconnect_reports_provider_revocation_failure_without_secret_detail(
             assert record.status == "disconnected"
             assert "secret-token-value" not in record.metadata_json
             assert '"provider_revocation": "failed"' in record.metadata_json
+
+
+def test_disconnect_reports_false_provider_revoke_as_failed(
+    mock_settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(MockPlatformProvider, "revoke", lambda self, token: False)
+    with TestClient(create_app(mock_settings), base_url="http://127.0.0.1:8000") as client:
+        account = client.get("/api/platforms/accounts").json()[0]
+        response = client.post(
+            f"/api/platforms/accounts/{account['id']}/disconnect",
+            json={"confirmed": True},
+        )
+        assert response.status_code == 200
+        assert response.json()["provider_revocation"] == "failed"
+
+
+def test_disconnect_reports_real_instagram_revocation_as_unsupported(tmp_path: Path) -> None:
+    settings = Settings(data_dir=tmp_path / "data", platform_provider="live")
+    app = create_app(settings)
+    database: Database = app.state.database
+    token_ref = "instagram-token-ref"
+    TokenStore(settings.resolved_data_dir / "secrets").store(
+        token_ref, TokenSet(access_token="instagram-access-token")
+    )
+    with database.session() as session:
+        account = ConnectedAccount(
+            platform="instagram",
+            external_account_id="instagram-user",
+            status="connected",
+            token_ref=token_ref,
+        )
+        session.add(account)
+        session.flush()
+        account_id = account.id
+    with TestClient(app, base_url="http://127.0.0.1:8000") as client:
+        response = client.post(
+            f"/api/platforms/accounts/{account_id}/disconnect",
+            json={"confirmed": True},
+        )
+        assert response.status_code == 200
+        payload = response.json()
+        assert payload["provider_revocation"] == "unsupported"
+        assert payload["local_token_deleted"] is True
+        assert "instagram-access-token" not in str(payload)
+
+
+def test_disconnect_retry_preserves_original_revocation_outcome(mock_settings: Settings) -> None:
+    with TestClient(create_app(mock_settings), base_url="http://127.0.0.1:8000") as client:
+        account = client.get("/api/platforms/accounts").json()[0]
+        first = client.post(
+            f"/api/platforms/accounts/{account['id']}/disconnect",
+            json={"confirmed": True},
+        )
+        assert first.status_code == 200
+        assert first.json()["provider_revocation"] == "revoked"
+
+        retry = client.post(
+            f"/api/platforms/accounts/{account['id']}/disconnect",
+            json={"confirmed": True},
+        )
+
+        assert retry.status_code == 200
+        assert retry.json()["provider_revocation"] == "revoked"
+        assert retry.json()["local_token_deleted"] is True
+        database: Database = client.app.state.database
+        with database.session() as session:
+            record = session.get(ConnectedAccount, account["id"])
+            assert record is not None
+            assert '"provider_revocation": "revoked"' in record.metadata_json
+
+
+@pytest.mark.parametrize("corrupt_metadata", ["not-json{", "[]"])
+def test_disconnect_tolerates_corrupt_account_metadata(
+    mock_settings: Settings, corrupt_metadata: str
+) -> None:
+    app = create_app(mock_settings)
+    with TestClient(app, base_url="http://127.0.0.1:8000") as client:
+        account = client.get("/api/platforms/accounts").json()[0]
+        database: Database = app.state.database
+        with database.session() as session:
+            record = session.get(ConnectedAccount, account["id"])
+            assert record is not None
+            record.metadata_json = corrupt_metadata
+
+        response = client.post(
+            f"/api/platforms/accounts/{account['id']}/disconnect",
+            json={"confirmed": True},
+        )
+
+        assert response.status_code == 200
+        assert response.json()["provider_revocation"] == "revoked"
+        with database.session() as session:
+            record = session.get(ConnectedAccount, account["id"])
+            assert record is not None
+            assert record.status == "disconnected"
+            assert '"provider_revocation": "revoked"' in record.metadata_json
+
+
+def test_disconnect_reports_local_token_delete_failure_without_secret_detail(
+    mock_settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail_delete(self: TokenStore, token_ref: str) -> None:
+        raise TokenStoreError("simulated delete failure")
+
+    app = create_app(mock_settings)
+    with TestClient(app, base_url="http://127.0.0.1:8000") as client:
+        account = client.get("/api/platforms/accounts").json()[0]
+        database: Database = app.state.database
+        with database.session() as session:
+            record = session.get(ConnectedAccount, account["id"])
+            assert record is not None
+            token_ref = record.token_ref
+        assert token_ref is not None
+        monkeypatch.setattr(TokenStore, "delete", fail_delete)
+
+        response = client.post(
+            f"/api/platforms/accounts/{account['id']}/disconnect",
+            json={"confirmed": True},
+        )
+
+        assert response.status_code == 200
+        payload = response.json()
+        assert payload["local_token_deleted"] is False
+        assert payload["provider_revocation"] == "revoked"
+        assert "simulated delete failure" not in str(payload)
+        store = TokenStore(mock_settings.resolved_data_dir / "secrets")
+        assert store.load(str(token_ref)) is not None
+        with database.session() as session:
+            record = session.get(ConnectedAccount, account["id"])
+            assert record is not None
+            assert '"local_token_deleted": false' in record.metadata_json
+            assert "simulated delete failure" not in record.metadata_json
+
+
+def test_disconnect_revocation_failure_does_not_log_token_material(
+    mock_settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    def fail_revoke(self: MockPlatformProvider, token: TokenSet) -> bool:
+        raise ProviderError(f"provider rejected {token.access_token}", status=400)
+
+    monkeypatch.setattr(MockPlatformProvider, "revoke", fail_revoke)
+    with TestClient(create_app(mock_settings), base_url="http://127.0.0.1:8000") as client:
+        account = client.get("/api/platforms/accounts").json()[0]
+        response = client.post(
+            f"/api/platforms/accounts/{account['id']}/disconnect",
+            json={"confirmed": True},
+        )
+        assert response.status_code == 200
+        assert response.json()["provider_revocation"] == "failed"
+        captured = capsys.readouterr()
+        assert "mock-access-token" not in captured.out
+        assert "mock-access-token" not in captured.err
 
 
 def test_disconnect_requires_confirmation(mock_settings: Settings) -> None:
