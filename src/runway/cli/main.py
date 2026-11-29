@@ -320,6 +320,12 @@ def representation_backfill(
         "--until-complete",
         help="Run bounded batches until no pending item remains.",
     ),
+    max_zero_progress_batches: int = typer.Option(
+        3,
+        min=1,
+        max=100,
+        help="Stop --until-complete after this many consecutive batches with no completions.",
+    ),
 ) -> None:
     """Backfill one resumable representation set without activating it."""
     from runway.intelligence.neural_providers import configured_provider_registry
@@ -333,12 +339,22 @@ def representation_backfill(
         configured_provider_registry(settings),
     )
     result = service.backfill(set_id, batch_size=batch_size)
+    zero_progress_batches = 0
+    if _result_integer(result, "batch_completed") > 0:
+        zero_progress_batches = 0
+    elif _result_integer(result, "batch_attempted") > 0:
+        zero_progress_batches = 1
     while (
         until_complete
+        and zero_progress_batches < max_zero_progress_batches
         and _result_integer(result, "complete") < _result_integer(result, "expected")
         and _result_integer(result, "batch_attempted") > 0
     ):
         result = service.backfill(set_id, batch_size=batch_size)
+        if _result_integer(result, "batch_completed") > 0:
+            zero_progress_batches = 0
+        elif _result_integer(result, "batch_attempted") > 0:
+            zero_progress_batches += 1
     typer.echo(json.dumps(result, indent=2, default=str))
     if _result_integer(result, "failed"):
         raise typer.Exit(code=1)
