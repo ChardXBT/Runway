@@ -92,6 +92,29 @@ async function postJson<T>(
   return readApiJson(response, { validate, failureMessage });
 }
 
+type DisconnectResponse = {
+  account_id: number;
+  status: "disconnected";
+  local_disconnect: "completed";
+  local_token_deleted: boolean;
+  provider_revocation: "revoked" | "unsupported" | "failed" | "local_only";
+};
+
+function isDisconnectResponse(value: unknown): value is DisconnectResponse {
+  if (typeof value !== "object" || value === null) return false;
+  const payload = value as Record<string, unknown>;
+  return (
+    typeof payload.account_id === "number" &&
+    payload.status === "disconnected" &&
+    payload.local_disconnect === "completed" &&
+    typeof payload.local_token_deleted === "boolean" &&
+    (payload.provider_revocation === "revoked" ||
+      payload.provider_revocation === "unsupported" ||
+      payload.provider_revocation === "failed" ||
+      payload.provider_revocation === "local_only")
+  );
+}
+
 function isAuthorizationUrl(value: unknown): value is { authorization_url: string } {
   return (
     typeof value === "object" &&
@@ -368,26 +391,28 @@ function AccountCard({
       const payload = await postJson(
         `/api/platforms/accounts/${account.id}/disconnect`,
         { confirmed: true },
-        (value): value is { account_id: number; provider_revocation?: string } =>
-          typeof value === "object" &&
-          value !== null &&
-          typeof (value as { account_id?: unknown }).account_id === "number",
+        isDisconnectResponse,
         "Could not disconnect the account.",
       );
+      const localDetail = payload.local_token_deleted
+        ? "Local token was deleted."
+        : "Local token deletion was not confirmed.";
       const revocationDetail =
         payload.provider_revocation === "revoked"
           ? "Provider access was revoked."
           : payload.provider_revocation === "unsupported"
-            ? "Provider revocation is not supported; local access was removed."
+            ? "Provider revocation is not supported."
             : payload.provider_revocation === "failed"
-              ? "Provider revocation failed; local access was removed."
-              : "No provider token was available to revoke; local access was removed.";
+              ? "Provider revocation failed."
+              : "No provider token was available to revoke.";
       setMessageTone(
-        payload.provider_revocation === "failed"
+        payload.provider_revocation === "failed" || !payload.local_token_deleted
           ? "status-tone-warning"
           : "status-tone-success",
       );
-      setMessage(`Account disconnected. Historical content was kept. ${revocationDetail}`);
+      setMessage(
+        `Account disconnected. Historical content was kept. ${localDetail} ${revocationDetail}`,
+      );
       onChanged();
     } catch (err) {
       setMessageTone("status-tone-danger");
