@@ -2330,6 +2330,21 @@ class YouTubeBrowserPublisher:
                 stale_reason = "attempt_state_not_verifiable"
             elif proposal.status not in VERIFIABLE_PROPOSAL_STATUSES:
                 stale_reason = "proposal_state_not_verifiable"
+            elif not proposal.scheduled_publish_at:
+                stale_reason = "checked_payload_unavailable"
+
+            checked_payload_hash = lineage.checked_payload_hash
+            current_checked_payload_hash: str | None = None
+            if stale_reason is None and checked_payload_hash is not None:
+                _current_post, current_checked_payload_hash = self._current_verification_payload(
+                    session,
+                    proposal,
+                )
+                if current_checked_payload_hash is None or not hmac.compare_digest(
+                    current_checked_payload_hash,
+                    checked_payload_hash,
+                ):
+                    stale_reason = "checked_payload_changed"
 
             if stale_reason is not None:
                 current_attempt_id = current_attempt.id if current_attempt is not None else None
@@ -2341,6 +2356,7 @@ class YouTubeBrowserPublisher:
                     "expected_attempt_id": lineage.attempt_id,
                     "expected_payload_hash": lineage.attempt_payload_hash,
                     "checked_payload_hash": lineage.checked_payload_hash,
+                    "current_checked_payload_hash": current_checked_payload_hash,
                     "current_attempt_id": current_attempt_id,
                     "current_payload_hash": current_payload_hash,
                     "stale_reason": stale_reason,
@@ -2581,47 +2597,53 @@ class YouTubeBrowserPublisher:
             planned = datetime.fromisoformat(proposal.scheduled_publish_at)
             channel = get_channel(session, self.settings.channel_handle)
             self._validate_channel_timestamp(planned, ZoneInfo(channel.timezone))
-            candidate = session.get(CandidateImage, proposal.candidate_image_id)
-            media = session.get(MediaAsset, candidate.media_asset_id) if candidate else None
-            local_image_path = (
-                str(self.settings.resolved_data_dir / media.local_path) if media else ""
-            )
-            image_sha256: str | None = None
-            if media is not None:
-                try:
-                    relative_media = Path(media.local_path).relative_to("media")
-                    media_root = (self.settings.resolved_data_dir / "media").resolve()
-                    image_path = (media_root / relative_media).resolve()
-                    if image_path.is_relative_to(media_root) and image_path.is_file():
-                        digest = hashlib.sha256()
-                        with image_path.open("rb") as image_file:
-                            for chunk in iter(lambda: image_file.read(1024 * 1024), b""):
-                                digest.update(chunk)
-                        image_sha256 = digest.hexdigest()
-                except (OSError, ValueError):
-                    image_sha256 = None
-            post = PreparedPost(
-                proposal_id=proposal.id,
-                planned_publish_at=proposal.scheduled_publish_at,
-                caption=proposal.final_caption,
-                local_image_path=local_image_path,
-            )
-            if image_sha256 is None and media is not None:
-                # Verification is read-only and does not need the image bytes. When
-                # the local file has been removed after submission, the content hash
-                # recorded for the media asset still binds the checked caption and
-                # schedule slot to the payload that was submitted. Never substitute
-                # the attempt hash itself here: doing so would hide caption or slot
-                # drift exactly when the file needed to recompute it is unavailable.
-                image_sha256 = media.sha256
-            checked_payload_hash = (
-                self._payload_hash(post, image_sha256) if image_sha256 is not None else None
-            )
+            post, checked_payload_hash = self._current_verification_payload(session, proposal)
             return post, VerificationLineage(
                 attempt_id=attempt.id,
                 attempt_payload_hash=attempt.payload_hash,
                 checked_payload_hash=checked_payload_hash,
             )
+
+    def _current_verification_payload(
+        self,
+        session: Session,
+        proposal: Proposal,
+    ) -> tuple[PreparedPost, str | None]:
+        candidate = session.get(CandidateImage, proposal.candidate_image_id)
+        media = session.get(MediaAsset, candidate.media_asset_id) if candidate else None
+        local_image_path = str(self.settings.resolved_data_dir / media.local_path) if media else ""
+        image_sha256: str | None = None
+        if media is not None:
+            try:
+                relative_media = Path(media.local_path).relative_to("media")
+                media_root = (self.settings.resolved_data_dir / "media").resolve()
+                image_path = (media_root / relative_media).resolve()
+                if image_path.is_relative_to(media_root) and image_path.is_file():
+                    digest = hashlib.sha256()
+                    with image_path.open("rb") as image_file:
+                        for chunk in iter(lambda: image_file.read(1024 * 1024), b""):
+                            digest.update(chunk)
+                    image_sha256 = digest.hexdigest()
+            except (OSError, ValueError):
+                image_sha256 = None
+        post = PreparedPost(
+            proposal_id=proposal.id,
+            planned_publish_at=proposal.scheduled_publish_at,
+            caption=proposal.final_caption,
+            local_image_path=local_image_path,
+        )
+        if image_sha256 is None and media is not None:
+            # Verification is read-only and does not need the image bytes. When
+            # the local file has been removed after submission, the content hash
+            # recorded for the media asset still binds the checked caption and
+            # schedule slot to the payload that was submitted. Never substitute
+            # the attempt hash itself here: doing so would hide caption or slot
+            # drift exactly when the file needed to recompute it is unavailable.
+            image_sha256 = media.sha256
+        checked_payload_hash = (
+            self._payload_hash(post, image_sha256) if image_sha256 is not None else None
+        )
+        return post, checked_payload_hash
 
     def _publishing_preflight(
         self,

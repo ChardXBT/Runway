@@ -3382,6 +3382,179 @@ async def test_manual_verification_after_original_attempt_failure_is_conflicting
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("drift_kind", "expected_reason"),
+    [
+        ("caption", "checked_payload_changed"),
+        ("image", "checked_payload_changed"),
+        ("missing_slot", "checked_payload_unavailable"),
+    ],
+)
+async def test_manual_verification_is_late_when_checked_payload_drifts_in_flight(
+    database: Database,
+    settings: Settings,
+    drift_kind: str,
+    expected_reason: str,
+) -> None:
+    proposal_id = await _scheduled_proposal(database, settings)
+    authorized = _authorized_settings(settings)
+    schedule_adapter = FakeYouTubeAdapter()
+    schedule_adapter.schedule_receipt = BrowserScheduleReceipt(
+        submitted=True,
+        verified=False,
+        detail="Original submission may have succeeded; verification was inconclusive.",
+    )
+    publisher = YouTubeBrowserPublisher(database, authorized, schedule_adapter)
+    queued = publisher.queue_attempt(proposal_id)
+    result = await publisher.process_queued_attempt(int(queued["id"]))
+    assert result.status == "publish_unverified"
+    with database.session() as session:
+        proposal = session.get(Proposal, proposal_id)
+        assert proposal is not None
+        candidate = session.get(CandidateImage, proposal.candidate_image_id)
+        assert candidate is not None
+        media = session.get(MediaAsset, candidate.media_asset_id)
+        assert media is not None
+        image_path = settings.resolved_data_dir / media.local_path
+
+    adapter = _PausedVerifyAdapter()
+    adapter.verify_receipt = BrowserScheduleReceipt(
+        submitted=True,
+        verified=True,
+        external_id="Ugin-flight-drift",
+        external_url="https://www.youtube.com/post/Ugin-flight-drift",
+        screenshot_paths=["in-flight-drift.png"],
+        detail="Manual verification evidence for the pre-drift payload.",
+    )
+    verification_publisher = YouTubeBrowserPublisher(database, authorized, adapter)
+    verification_task = asyncio.create_task(
+        verification_publisher.verify_scheduled_post(proposal_id)
+    )
+    await asyncio.wait_for(adapter.verify_started.wait(), timeout=5)
+    if drift_kind == "caption":
+        with database.session() as session:
+            proposal = session.get(Proposal, proposal_id)
+            assert proposal is not None
+            proposal.final_caption = f"{proposal.final_caption} in-flight edit"
+    elif drift_kind == "missing_slot":
+        with database.session() as session:
+            proposal = session.get(Proposal, proposal_id)
+            assert proposal is not None
+            proposal.scheduled_publish_at = None
+    else:
+        image_path.write_bytes(b"replacement image bytes after verification started")
+
+    adapter.release_verification.set()
+    verification = await verification_task
+
+    assert verification.verified is True
+    assert verification.status == "publish_unverified"
+    assert "stale" in verification.detail
+    with database.session() as session:
+        proposal = session.get(Proposal, proposal_id)
+        assert proposal is not None
+        assert proposal.status == "publish_unverified"
+        assert proposal.external_post_id is None
+        assert proposal.external_post_url is None
+        assert proposal.scheduled_verified_at is None
+        evidence_events = session.scalars(
+            select(AuditEvent).where(AuditEvent.event_type == "youtube_late_verification")
+        ).all()
+        assert len(evidence_events) == 1
+        details = json.loads(evidence_events[0].details_json)
+        assert details["stale_reason"] == expected_reason
+        assert details["current_checked_payload_hash"] != details["checked_payload_hash"]
+        verified_events = session.scalars(
+            select(AuditEvent).where(AuditEvent.event_type == "youtube_schedule_verified")
+        ).all()
+        assert verified_events == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("mutation", "expected_reason"),
+    [
+        ("delete", "attempt_lineage_missing"),
+        ("payload_hash", "payload_hash_changed"),
+        ("unknown_state", "attempt_state_unknown"),
+    ],
+)
+async def test_manual_verification_is_late_when_attempt_lineage_is_corrupted_in_flight(
+    database: Database,
+    settings: Settings,
+    mutation: str,
+    expected_reason: str,
+) -> None:
+    proposal_id = await _scheduled_proposal(database, settings)
+    authorized = _authorized_settings(settings)
+    schedule_adapter = FakeYouTubeAdapter()
+    schedule_adapter.schedule_receipt = BrowserScheduleReceipt(
+        submitted=True,
+        verified=False,
+        detail="Original submission may have succeeded; verification was inconclusive.",
+    )
+    publisher = YouTubeBrowserPublisher(database, authorized, schedule_adapter)
+    queued = publisher.queue_attempt(proposal_id)
+    attempt_id = int(queued["id"])
+    result = await publisher.process_queued_attempt(attempt_id)
+    assert result.status == "publish_unverified"
+
+    adapter = _PausedVerifyAdapter()
+    adapter.verify_receipt = BrowserScheduleReceipt(
+        submitted=True,
+        verified=True,
+        external_id="Ugcorrupt-attempt-lineage",
+        external_url="https://www.youtube.com/post/Ugcorrupt-attempt-lineage",
+        screenshot_paths=["corrupt-attempt-lineage.png"],
+        detail="Manual verification evidence arrived after attempt corruption.",
+    )
+    verification_publisher = YouTubeBrowserPublisher(database, authorized, adapter)
+    verification_task = asyncio.create_task(
+        verification_publisher.verify_scheduled_post(proposal_id)
+    )
+    await asyncio.wait_for(adapter.verify_started.wait(), timeout=5)
+    with database.session() as session:
+        attempt = session.get(PublishAttempt, attempt_id)
+        assert attempt is not None
+        if mutation == "delete":
+            session.delete(attempt)
+        elif mutation == "payload_hash":
+            attempt.payload_hash = "0" * 64
+        else:
+            attempt.status = "submitting"
+
+    adapter.release_verification.set()
+    verification = await verification_task
+
+    assert verification.verified is True
+    assert verification.status == "publish_unverified"
+    assert "stale" in verification.detail
+    with database.session() as session:
+        proposal = session.get(Proposal, proposal_id)
+        assert proposal is not None
+        assert proposal.status == "publish_unverified"
+        assert proposal.external_post_id is None
+        assert proposal.external_post_url is None
+        assert proposal.scheduled_verified_at is None
+        evidence_events = session.scalars(
+            select(AuditEvent).where(AuditEvent.event_type == "youtube_late_verification")
+        ).all()
+        assert len(evidence_events) == 1
+        details = json.loads(evidence_events[0].details_json)
+        assert details["stale_reason"] == expected_reason
+        assert details["expected_attempt_id"] == attempt_id
+        if mutation == "delete":
+            assert details["attempt_status"] == "missing"
+            assert details["current_attempt_id"] is None
+        else:
+            assert details["current_attempt_id"] == attempt_id
+        verified_events = session.scalars(
+            select(AuditEvent).where(AuditEvent.event_type == "youtube_schedule_verified")
+        ).all()
+        assert verified_events == []
+
+
+@pytest.mark.asyncio
 async def test_manual_verification_is_late_when_proposal_leaves_verifiable_state(
     database: Database,
     settings: Settings,
