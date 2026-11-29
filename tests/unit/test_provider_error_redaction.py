@@ -1,0 +1,218 @@
+from __future__ import annotations
+
+import json
+import logging
+from pathlib import Path
+
+import httpx
+import pytest
+
+from runway.config import Settings
+from runway.db import initialize_database
+from runway.platforms.base import ProviderError, TokenSet, safe_error_summary
+from runway.platforms.capabilities import Platform
+from runway.platforms.instagram import InstagramProvider
+from runway.platforms.mock import MockPlatformProvider
+from runway.platforms.registry import ProviderRegistry
+from runway.platforms.sync import SyncService
+
+FAKE_ACCESS = "fake-access-token-9f8e7d6c5b"
+FAKE_REFRESH = "fake-refresh-token-1a2b3c4d5e"
+
+
+def _settings(tmp_path: Path) -> Settings:
+    return Settings(
+        data_dir=tmp_path / "data",
+        instagram_app_id="ig-app",
+        instagram_app_secret="ig-secret",
+        inbox_replies_enabled=True,
+    )
+
+
+def test_instagram_provider_error_never_carries_exact_bearer_token(tmp_path: Path) -> None:
+    """Provider error detail echoes the bearer token verbatim; the raised
+    ProviderError must have it redacted before any caller can log or persist it."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            400,
+            json={
+                "error": {
+                    "message": f"debug echo: token {FAKE_ACCESS} was rejected",
+                    "code": 100,
+                }
+            },
+        )
+
+    client = httpx.Client(transport=httpx.MockTransport(handler), timeout=20.0)
+    provider = InstagramProvider(_settings(tmp_path), client)
+    token = TokenSet(access_token=FAKE_ACCESS, extra={"user_id": "u1"})
+
+    with pytest.raises(ProviderError) as captured:
+        provider.fetch_identity(token)
+
+    assert FAKE_ACCESS not in captured.value.detail
+    assert "[redacted]" in captured.value.detail
+
+
+def test_instagram_long_lived_exchange_error_redacts_query_token(tmp_path: Path) -> None:
+    """The long-lived exchange puts the token in the documented query params;
+    an echoing provider error must not carry it out."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            400,
+            json={"error": {"message": f"access_token {FAKE_ACCESS} invalid", "code": 190}},
+        )
+
+    client = httpx.Client(transport=httpx.MockTransport(handler), timeout=20.0)
+    provider = InstagramProvider(_settings(tmp_path), client)
+
+    with pytest.raises(ProviderError) as captured:
+        provider.exchange_long_lived(TokenSet(access_token=FAKE_ACCESS))
+
+    assert FAKE_ACCESS not in captured.value.detail
+
+
+def test_instagram_insights_warning_never_carries_token(tmp_path: Path) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/insights"):
+            return httpx.Response(
+                400,
+                json={"error": {"message": f"echo {FAKE_ACCESS}", "code": 100}},
+            )
+        return httpx.Response(200, json={"media_type": "IMAGE", "media_product_type": "IMAGE"})
+
+    client = httpx.Client(transport=httpx.MockTransport(handler), timeout=20.0)
+    provider = InstagramProvider(_settings(tmp_path), client)
+    metrics = provider.fetch_content_metrics(TokenSet(access_token=FAKE_ACCESS), ["ig1"])
+
+    assert metrics["ig1"] == {}
+    assert provider.warnings
+    assert all(FAKE_ACCESS not in warning for warning in provider.warnings)
+
+
+def test_safe_error_summary_redacts_exact_sensitive_values() -> None:
+    exc = ProviderError(f"upstream rejected {FAKE_ACCESS} and {FAKE_REFRESH}")
+    summary = safe_error_summary(exc, sensitive_values=[FAKE_ACCESS, FAKE_REFRESH])
+    assert FAKE_ACCESS not in summary
+    assert FAKE_REFRESH not in summary
+    assert "upstream rejected" in summary
+
+
+def test_safe_error_summary_without_sensitive_values_keeps_useful_detail() -> None:
+    exc = ProviderError("plain provider outage")
+    assert safe_error_summary(exc) == "plain provider outage"
+
+
+def test_sync_totals_warning_log_never_contains_access_token(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A provider object echoing the exact token through a totals failure must
+    not leak it into the sync warning log (stdout/stderr), whatever the source."""
+
+    settings = Settings(data_dir=tmp_path / "data", platform_provider="mock")
+    database = initialize_database(settings)
+    registry = ProviderRegistry(database, settings)
+    registry.ensure_mock_accounts()
+    service = SyncService(database, settings, registry)
+
+    with database.session() as session:
+        from sqlalchemy import select
+
+        from runway.db.models import ConnectedAccount
+
+        account = session.scalar(
+            select(ConnectedAccount).where(ConnectedAccount.platform == "instagram")
+        )
+        assert account is not None
+        account_id = account.id
+
+    class EchoingTotals(InstagramProvider):
+        def fetch_identity(self, token):
+            from runway.platforms.base import AccountIdentity
+
+            return AccountIdentity(external_account_id="u1")
+
+        def fetch_account_totals(self, token):
+            raise ProviderError(f"totals echo {FAKE_ACCESS}")
+
+    echoing = EchoingTotals(settings)
+    token = TokenSet(access_token=FAKE_ACCESS)
+    records: list[str] = []
+
+    class Capture(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            records.append(record.getMessage())
+
+    sync_logger = logging.getLogger("runway.platforms.sync")
+    handler = Capture()
+    sync_logger.addHandler(handler)
+    try:
+        service._step_identity(echoing, account_id, token)
+    finally:
+        sync_logger.removeHandler(handler)
+
+    assert records, "totals failure must produce a warning log record"
+    rendered = "\n".join(records)
+    assert "totals echo" in rendered or "unavailable" in rendered
+    assert FAKE_ACCESS not in rendered
+    database.engine.dispose()
+
+
+def test_sync_step_failure_records_redacted_error_in_durable_state(tmp_path: Path) -> None:
+    """A step failure echoing exact token material must persist only redacted
+    text into sync run steps and the account error (metadata surfaces)."""
+
+    settings = Settings(data_dir=tmp_path / "data", platform_provider="mock")
+    database = initialize_database(settings)
+    registry = ProviderRegistry(database, settings)
+    registry.ensure_mock_accounts()
+    service = SyncService(database, settings, registry)
+
+    with database.session() as session:
+        from sqlalchemy import select
+
+        from runway.db.models import ConnectedAccount
+
+        account = session.scalar(
+            select(ConnectedAccount).where(ConnectedAccount.platform == "youtube")
+        )
+        assert account is not None
+        account_id = account.id
+
+    class EchoingContent(MockPlatformProvider):
+        def list_content(self, token, *, cursor, limit):
+            raise ProviderError(f"echo access {token.access_token} refresh {FAKE_REFRESH}")
+
+    registry.set_provider(Platform.youtube, EchoingContent(Platform.youtube, settings))
+    # Overwrite the seeded token with marker material for this run.
+    with database.session() as session:
+        from sqlalchemy import select
+
+        from runway.db.models import ConnectedAccount
+
+        record = session.get(ConnectedAccount, account_id)
+        assert record is not None
+        token_ref = record.token_ref
+    assert token_ref is not None
+    registry.token_store.store(
+        token_ref, TokenSet(access_token=FAKE_ACCESS, refresh_token=FAKE_REFRESH)
+    )
+
+    run = service.run(account_id)
+
+    assert run.status in {"partial", "failed"}
+    steps = json.loads(run.steps_json)
+    rendered = json.dumps(steps) + (run.error_summary or "")
+    assert FAKE_ACCESS not in rendered
+    assert FAKE_REFRESH not in rendered
+    with database.session() as session:
+        from runway.db.models import ConnectedAccount
+
+        account = session.get(ConnectedAccount, account_id)
+        assert account is not None
+        if account.last_error:
+            assert FAKE_ACCESS not in account.last_error
+            assert FAKE_REFRESH not in account.last_error
+    database.engine.dispose()
