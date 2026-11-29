@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import time
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -237,7 +238,7 @@ def test_disconnect_reports_unsupported_provider_revocation(
 def test_disconnect_reports_provider_revocation_failure_without_secret_detail(
     mock_settings: Settings, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def fail_revoke(self: MockPlatformProvider, token) -> bool:
+    def fail_revoke(self: MockPlatformProvider, token: TokenSet) -> bool:
         raise ProviderError("provider rejected secret-token-value", status=400)
 
     monkeypatch.setattr(MockPlatformProvider, "revoke", fail_revoke)
@@ -354,6 +355,87 @@ def test_disconnect_tolerates_corrupt_account_metadata(
             assert record is not None
             assert record.status == "disconnected"
             assert '"provider_revocation": "revoked"' in record.metadata_json
+
+
+def test_disconnect_without_stored_token_reports_local_only(
+    mock_settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def revoke_must_not_run(self: MockPlatformProvider, token: TokenSet) -> bool:
+        raise AssertionError("revoke must not run without a stored token")
+
+    monkeypatch.setattr(MockPlatformProvider, "revoke", revoke_must_not_run)
+    app = create_app(mock_settings)
+    with TestClient(app, base_url="http://127.0.0.1:8000") as client:
+        account = client.get("/api/platforms/accounts").json()[0]
+        database: Database = app.state.database
+        with database.session() as session:
+            record = session.get(ConnectedAccount, account["id"])
+            assert record is not None
+            record.token_ref = None
+
+        response = client.post(
+            f"/api/platforms/accounts/{account['id']}/disconnect",
+            json={"confirmed": True},
+        )
+
+        assert response.status_code == 200
+        payload = response.json()
+        assert payload["provider_revocation"] == "local_only"
+        assert payload["local_token_deleted"] is False
+
+
+def test_disconnect_reports_revocation_timeout_as_failed_without_token_detail(
+    mock_settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def timeout_revoke(self: MockPlatformProvider, token: TokenSet) -> bool:
+        raise ProviderError(
+            f"provider timed out while processing {token.access_token}",
+            retryable=True,
+            delivery_unknown=True,
+        )
+
+    monkeypatch.setattr(MockPlatformProvider, "revoke", timeout_revoke)
+    with TestClient(create_app(mock_settings), base_url="http://127.0.0.1:8000") as client:
+        account = client.get("/api/platforms/accounts").json()[0]
+        response = client.post(
+            f"/api/platforms/accounts/{account['id']}/disconnect",
+            json={"confirmed": True},
+        )
+        assert response.status_code == 200
+        payload = response.json()
+        assert payload["provider_revocation"] == "failed"
+        assert "mock-access-token" not in str(payload)
+
+
+def test_disconnect_preserves_unicode_metadata_and_writes_timezone_timestamp(
+    mock_settings: Settings,
+) -> None:
+    app = create_app(mock_settings)
+    with TestClient(app, base_url="http://127.0.0.1:8000") as client:
+        account = client.get("/api/platforms/accounts").json()[0]
+        database: Database = app.state.database
+        with database.session() as session:
+            record = session.get(ConnectedAccount, account["id"])
+            assert record is not None
+            record.metadata_json = json.dumps(
+                {"operator_note": "héllo 世界", "nested": {"z": 1, "a": 2}},
+                ensure_ascii=False,
+            )
+
+        response = client.post(
+            f"/api/platforms/accounts/{account['id']}/disconnect",
+            json={"confirmed": True},
+        )
+
+        assert response.status_code == 200
+        with database.session() as session:
+            record = session.get(ConnectedAccount, account["id"])
+            assert record is not None
+            metadata = json.loads(record.metadata_json)
+            assert metadata["operator_note"] == "héllo 世界"
+            audit = metadata["last_disconnect"]
+            assert audit["disconnected_at"].endswith("+00:00")
+            assert audit["provider_revocation"] == "revoked"
 
 
 def test_disconnect_reports_local_token_delete_failure_without_secret_detail(
