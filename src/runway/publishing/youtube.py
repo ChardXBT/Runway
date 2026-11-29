@@ -12,6 +12,7 @@ import subprocess
 import threading
 from collections.abc import Callable
 from contextlib import suppress
+from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Protocol, TypeVar, cast
@@ -49,6 +50,12 @@ from runway.domain.state_machine import (
     require_attempt_transition,
     require_transition,
     transition_attempt,
+)
+from runway.proposals.schedule_slots import (
+    RESERVING_PROPOSAL_STATUSES,
+    release_lineup_slot_claim,
+    replace_lineup_slot_claims,
+    synchronize_lineup_slot_claims,
 )
 from runway.publishing.base import (
     AssistedPost,
@@ -120,6 +127,16 @@ class PublishingPreflight(BaseModel):
     warnings: list[str] = Field(default_factory=list)
 
 
+@dataclass(frozen=True, slots=True)
+class VerificationLineage:
+    """The attempt and payload a read-only verification actually checked."""
+
+    attempt_id: int
+    attempt_payload_hash: str
+    attempt_status: str
+    checked_payload_hash: str | None
+
+
 class StalePublishAttempt(ValueError):
     """A queued attempt was superseded before the browser touched YouTube."""
 
@@ -139,6 +156,24 @@ T = TypeVar("T")
 # in another process (the CLI and the app share the database); older rows are
 # provably leftovers a crash can never finish.
 INTERRUPTED_SUBMISSION_GRACE = timedelta(minutes=15)
+INTERRUPTED_SUBMISSION_ERROR = (
+    "Submission was interrupted before a result was recorded; "
+    "verify the post on YouTube before retrying."
+)
+VERIFIABLE_ATTEMPT_STATUSES = frozenset(
+    {
+        PublishAttemptStatus.SUBMITTING,
+        PublishAttemptStatus.SUBMITTED_UNVERIFIED,
+        PublishAttemptStatus.VERIFIED,
+    }
+)
+VERIFIABLE_PROPOSAL_STATUSES = frozenset(
+    {
+        ProposalStatus.PUBLISHING.value,
+        ProposalStatus.PUBLISH_UNVERIFIED.value,
+        ProposalStatus.EXTERNALLY_SCHEDULED.value,
+    }
+)
 
 
 class YouTubeBrowserAdapter(Protocol):
@@ -1726,6 +1761,7 @@ class YouTubeBrowserPublisher:
         attempt_id: int | None,
         now: datetime,
         source: str,
+        evidence_details: dict[str, object] | None = None,
     ) -> tuple[str, str]:
         """Apply a verified/unverified outcome without overwriting a newer state.
 
@@ -1788,6 +1824,7 @@ class YouTubeBrowserPublisher:
                             "attempt_id": attempt_id,
                             "external_id": receipt.external_id,
                             "source": source,
+                            **(evidence_details or {}),
                         }
                     ),
                 )
@@ -1826,6 +1863,8 @@ class YouTubeBrowserPublisher:
         }
         if source == "verification":
             details["recovery_check"] = True
+        if evidence_details:
+            details.update(evidence_details)
         if resolution == "conflicting":
             details["committed_status"] = proposal.status
             event_type = f"youtube_conflicting_{source}"
@@ -2042,12 +2081,7 @@ class YouTubeBrowserPublisher:
                     PublishAttemptStatus.SUBMITTING,
                     PublishAttemptStatus.SUBMITTED_UNVERIFIED,
                     now=now,
-                    values={
-                        "error_summary": (
-                            "Submission was interrupted before a result was recorded; "
-                            "verify the post on YouTube before retrying."
-                        )
-                    },
+                    values={"error_summary": INTERRUPTED_SUBMISSION_ERROR},
                 )
                 if not claimed:
                     continue
@@ -2164,7 +2198,9 @@ class YouTubeBrowserPublisher:
 
                 current_slot = datetime.fromisoformat(current.planned_publish_at)
                 channel = get_channel(session, self.settings.channel_handle)
-                timezone = ZoneInfo(channel.timezone)
+                channel_id = channel.id
+                timezone_name = channel.timezone
+                timezone = ZoneInfo(timezone_name)
                 target_slot = current_slot
                 if new_scheduled_publish_at is not None and new_date is not None:
                     raise ValueError("send either a full timestamp or legacy new_date, not both")
@@ -2188,6 +2224,7 @@ class YouTubeBrowserPublisher:
                 if target_slot.astimezone(UTC) <= datetime.now(UTC) + timedelta(minutes=5):
                     raise ValueError("Lineup times must be at least five minutes in the future")
 
+                target_date = target_slot.astimezone(timezone).date()
                 occupant = None
                 if target_slot.isoformat() != current.planned_publish_at:
                     possible_occupants = session.scalars(
@@ -2195,15 +2232,9 @@ class YouTubeBrowserPublisher:
                             Proposal.id != proposal.id,
                             Proposal.channel_id == proposal.channel_id,
                             Proposal.scheduled_publish_at.is_not(None),
-                            Proposal.status.not_in(
-                                [
-                                    ProposalStatus.REJECTED.value,
-                                    ProposalStatus.CANCELLED.value,
-                                ]
-                            ),
+                            Proposal.status.in_(sorted(RESERVING_PROPOSAL_STATUSES)),
                         )
                     ).all()
-                    target_date = target_slot.astimezone(timezone).date()
                     target_occupants = [
                         item
                         for item in possible_occupants
@@ -2259,7 +2290,21 @@ class YouTubeBrowserPublisher:
                     )
 
             now = datetime.now(UTC)
-            with self.database.session() as session:
+            with self.database.immediate_session() as session:
+                active_slots = synchronize_lineup_slot_claims(
+                    session,
+                    channel_id,
+                    timezone_name,
+                )
+                affected_ids = {cast(int, record["id"]) for record in records}
+                target_conflicts = [
+                    proposal_id
+                    for proposal_id, (slot_date, _timestamp) in active_slots.items()
+                    if slot_date == target_date and proposal_id not in affected_ids
+                ]
+                if target_conflicts:
+                    raise RuntimeError("Lineup changed concurrently; refresh before trying again")
+                moved_entries: list[tuple[Proposal, str]] = []
                 for record in records:
                     record_id = cast(int, record["id"])
                     loaded = session.get(Proposal, record_id)
@@ -2286,6 +2331,7 @@ class YouTubeBrowserPublisher:
                     }
                     loaded.final_caption = updated_post.caption
                     loaded.scheduled_publish_at = updated_post.planned_publish_at
+                    moved_entries.append((loaded, updated_post.planned_publish_at))
                     invalidated = self._invalidate_active_attempts(session, loaded.id, now)
                     session.add(
                         ProposalEvent(
@@ -2315,6 +2361,12 @@ class YouTubeBrowserPublisher:
                             "swapped": len(records) > 1,
                         },
                     )
+
+                replace_lineup_slot_claims(
+                    session,
+                    moved_entries,
+                    timezone_name=timezone_name,
+                )
 
                 if cleaned_caption != old_caption:
                     selected = session.get(Proposal, proposal_id)
@@ -2360,7 +2412,7 @@ class YouTubeBrowserPublisher:
                 original_status = proposal.status
 
             now = datetime.now(UTC)
-            with self.database.session() as session:
+            with self.database.immediate_session() as session:
                 proposal = session.get(Proposal, proposal_id)
                 if proposal is None:
                     raise LookupError(f"proposal {proposal_id} not found")
@@ -2373,6 +2425,7 @@ class YouTubeBrowserPublisher:
                 old_slot = proposal.scheduled_publish_at
                 require_transition(proposal.status, ProposalStatus.CANCELLED)
                 proposal.status = ProposalStatus.CANCELLED.value
+                release_lineup_slot_claim(session, proposal.id)
                 proposal.scheduled_publish_at = None
                 invalidated = self._invalidate_active_attempts(session, proposal.id, now)
                 session.add(
@@ -2414,32 +2467,147 @@ class YouTubeBrowserPublisher:
         finally:
             self._confirm_lock.release()
 
+    async def verify_scheduled_post(self, proposal_id: int) -> VerificationResult:
+        validate_database_id(proposal_id, name="proposal_id")
+        self._require_enabled()
+        post, lineage = self._verification_post(proposal_id)
+        receipt = await self.adapter.verify(post)
+        final_status, detail = self._record_verification_outcome(
+            proposal_id,
+            receipt,
+            lineage,
+        )
+        return VerificationResult(
+            proposal_id=proposal_id,
+            verified=receipt.verified,
+            status=final_status,
+            detail=detail,
+        )
+
     def _record_verification_outcome(
         self,
         proposal_id: int,
         receipt: BrowserScheduleReceipt,
-    ) -> str:
-        """Settle verification evidence and any still-in-flight attempt atomically."""
+        lineage: VerificationLineage,
+    ) -> tuple[str, str]:
+        """Settle verification only while its attempt/payload lineage is current.
+
+        The first statement is a same-value UPDATE rather than a read: it starts
+        SQLite's write transaction before the lineage is inspected, so a queue
+        worker cannot commit a replacement between that inspection and the
+        proposal write. Evidence whose lineage changed is preserved on the
+        original attempt as late evidence instead of settling the replacement.
+        """
+        validate_database_id(proposal_id, name="proposal_id")
         now = datetime.now(UTC)
-        # Find the candidate in a short read transaction, then close it before
-        # settlement. SQLite/WAL cannot upgrade a stale read snapshot into a write
-        # transaction if a competing receipt commits in between; the settlement
-        # transaction below therefore starts with its first conditional UPDATE.
-        with self.database.session() as lookup_session:
-            attempt_id = lookup_session.scalar(
-                select(PublishAttempt.id)
-                .where(
-                    PublishAttempt.proposal_id == proposal_id,
-                    PublishAttempt.publisher == self.publisher_name,
-                    PublishAttempt.status == PublishAttemptStatus.SUBMITTING.value,
-                    PublishAttempt.submitted_at.is_not(None),
-                    PublishAttempt.completed_at.is_(None),
-                )
-                .order_by(desc(PublishAttempt.id))
-                .limit(1)
-            )
         with self.database.session() as session:
-            if attempt_id is not None:
+            cast(
+                CursorResult[Any],
+                session.execute(
+                    update(PublishAttempt)
+                    .where(PublishAttempt.id == lineage.attempt_id)
+                    .values(payload_hash=PublishAttempt.payload_hash)
+                    .execution_options(synchronize_session=False)
+                ),
+            )
+            proposal = session.get(Proposal, proposal_id)
+            if proposal is None:
+                raise LookupError(f"proposal {proposal_id} not found")
+            current_attempt = self._latest_attempt_in_session(session, proposal_id)
+            stale_reason: str | None = None
+            if current_attempt is None:
+                stale_reason = "attempt_lineage_missing"
+            elif current_attempt.id != lineage.attempt_id:
+                stale_reason = "attempt_lineage_changed"
+            elif lineage.checked_payload_hash is None:
+                stale_reason = "checked_payload_unavailable"
+            elif not hmac.compare_digest(
+                lineage.checked_payload_hash,
+                lineage.attempt_payload_hash,
+            ):
+                stale_reason = "checked_payload_mismatch"
+            elif not hmac.compare_digest(
+                current_attempt.payload_hash,
+                lineage.attempt_payload_hash,
+            ):
+                stale_reason = "payload_hash_changed"
+            elif attempt_status_of(current_attempt) is PublishAttemptStatus.UNKNOWN:
+                stale_reason = "attempt_state_unknown"
+            elif attempt_status_of(current_attempt) not in VERIFIABLE_ATTEMPT_STATUSES:
+                stale_reason = "attempt_state_not_verifiable"
+            elif proposal.status not in VERIFIABLE_PROPOSAL_STATUSES:
+                stale_reason = "proposal_state_not_verifiable"
+            elif not proposal.scheduled_publish_at:
+                stale_reason = "checked_payload_unavailable"
+
+            checked_payload_hash = lineage.checked_payload_hash
+            current_checked_payload_hash: str | None = None
+            if stale_reason is None and checked_payload_hash is not None:
+                _current_post, current_checked_payload_hash = self._current_verification_payload(
+                    session,
+                    proposal,
+                )
+                if current_checked_payload_hash is None or not hmac.compare_digest(
+                    current_checked_payload_hash,
+                    checked_payload_hash,
+                ):
+                    stale_reason = "checked_payload_changed"
+
+            if stale_reason is not None:
+                current_attempt_id = current_attempt.id if current_attempt is not None else None
+                current_payload_hash = (
+                    current_attempt.payload_hash if current_attempt is not None else None
+                )
+                original_attempt = session.get(PublishAttempt, lineage.attempt_id)
+                extra_details: dict[str, object] = {
+                    "expected_attempt_id": lineage.attempt_id,
+                    "expected_payload_hash": lineage.attempt_payload_hash,
+                    "checked_payload_hash": lineage.checked_payload_hash,
+                    "current_checked_payload_hash": current_checked_payload_hash,
+                    "current_attempt_id": current_attempt_id,
+                    "current_payload_hash": current_payload_hash,
+                    "stale_reason": stale_reason,
+                }
+                if original_attempt is not None:
+                    self._record_late_outcome(
+                        session,
+                        original_attempt,
+                        attempt_status_of(original_attempt),
+                        kind="verification",
+                        detail=receipt.detail,
+                        receipt=receipt,
+                        extra_details=extra_details,
+                    )
+                else:
+                    audit(
+                        session,
+                        "youtube_late_verification",
+                        "proposal",
+                        proposal_id,
+                        {
+                            "attempt_id": lineage.attempt_id,
+                            "attempt_status": "missing",
+                            "outcome": (
+                                "verified receipt" if receipt.verified else "unverified receipt"
+                            ),
+                            "detail": receipt.detail[:2000],
+                            "verified": receipt.verified,
+                            "external_id": receipt.external_id,
+                            "external_url": receipt.external_url,
+                            "screenshots": receipt.screenshot_paths,
+                            **extra_details,
+                        },
+                    )
+                return (
+                    proposal.status,
+                    "Verification evidence was stale for publish attempt "
+                    f"{lineage.attempt_id} and was recorded for review without "
+                    f"applying it to the replacement attempt: {receipt.detail}",
+                )
+
+            assert current_attempt is not None
+            current_attempt_status = attempt_status_of(current_attempt)
+            if current_attempt_status is PublishAttemptStatus.SUBMITTING:
                 attempt_target = (
                     PublishAttemptStatus.VERIFIED
                     if receipt.verified
@@ -2447,7 +2615,7 @@ class YouTubeBrowserPublisher:
                 )
                 claimed = self._conditional_attempt_transition(
                     session,
-                    attempt_id,
+                    lineage.attempt_id,
                     PublishAttemptStatus.SUBMITTING,
                     attempt_target,
                     now=now,
@@ -2459,38 +2627,39 @@ class YouTubeBrowserPublisher:
                     },
                 )
                 if not claimed:
-                    attempt = session.get(PublishAttempt, attempt_id)
-                    if attempt is not None:
-                        self._record_late_outcome(
-                            session,
-                            attempt,
-                            attempt_status_of(attempt),
-                            kind="verification",
-                            detail=receipt.detail,
-                            receipt=receipt,
-                        )
+                    session.refresh(current_attempt)
+                    current_attempt_status = attempt_status_of(current_attempt)
+            else:
+                claimed = False
+            interrupted_recovery_placeholder = (
+                current_attempt_status is PublishAttemptStatus.SUBMITTED_UNVERIFIED
+                and current_attempt.error_summary == INTERRUPTED_SUBMISSION_ERROR
+            )
+            settled_during_verification = (
+                lineage.attempt_status == PublishAttemptStatus.SUBMITTING.value
+                and current_attempt_status is not PublishAttemptStatus.SUBMITTING
+                and not interrupted_recovery_placeholder
+            )
+            if not claimed and settled_during_verification:
+                self._record_late_outcome(
+                    session,
+                    current_attempt,
+                    current_attempt_status,
+                    kind="verification",
+                    detail=receipt.detail,
+                    receipt=receipt,
+                    extra_details={"payload_hash": lineage.checked_payload_hash},
+                )
             final_status, _resolution = self._apply_submission_outcome_to_proposal(
                 session,
                 proposal_id,
                 receipt,
-                attempt_id=attempt_id,
+                attempt_id=lineage.attempt_id,
                 now=now,
                 source="verification",
+                evidence_details={"payload_hash": lineage.checked_payload_hash},
             )
-        return final_status
-
-    async def verify_scheduled_post(self, proposal_id: int) -> VerificationResult:
-        validate_database_id(proposal_id, name="proposal_id")
-        self._require_enabled()
-        post = self._verification_post(proposal_id)
-        receipt = await self.adapter.verify(post)
-        final_status = self._record_verification_outcome(proposal_id, receipt)
-        return VerificationResult(
-            proposal_id=proposal_id,
-            verified=receipt.verified,
-            status=final_status,
-            detail=receipt.detail,
-        )
+            return final_status, receipt.detail
 
     def attempt_status(self, attempt_id: int) -> dict[str, object]:
         validate_database_id(attempt_id, name="attempt_id")
@@ -2602,7 +2771,22 @@ class YouTubeBrowserPublisher:
         )
         return result.post, result.payload_hash
 
-    def _verification_post(self, proposal_id: int) -> PreparedPost:
+    def _latest_attempt_in_session(
+        self,
+        session: Session,
+        proposal_id: int,
+    ) -> PublishAttempt | None:
+        return session.scalar(
+            select(PublishAttempt)
+            .where(
+                PublishAttempt.proposal_id == proposal_id,
+                PublishAttempt.publisher == self.publisher_name,
+            )
+            .order_by(desc(PublishAttempt.id))
+            .limit(1)
+        )
+
+    def _verification_post(self, proposal_id: int) -> tuple[PreparedPost, VerificationLineage]:
         """Describe an already-submitted post for the read-only Scheduled-tab check.
 
         Verification writes nothing to YouTube, so the submit-only gates of
@@ -2610,35 +2794,76 @@ class YouTubeBrowserPublisher:
         image bytes) do not apply: an unverified post must stay verifiable once
         its slot is near or past. The proposal-status gate and the channel
         timestamp check that the Scheduled-tab date/time match relies on stay.
+        The returned lineage binds the outcome to the attempt payload that was
+        current before the external wait began.
         """
         validate_database_id(proposal_id, name="proposal_id")
-        allowed_statuses = {
-            ProposalStatus.PUBLISHING.value,
-            ProposalStatus.PUBLISH_UNVERIFIED.value,
-            ProposalStatus.EXTERNALLY_SCHEDULED.value,
-        }
+        allowed_statuses = VERIFIABLE_PROPOSAL_STATUSES
+        verifiable_attempt_states = VERIFIABLE_ATTEMPT_STATUSES
         with self.database.session() as session:
             proposal = session.get(Proposal, proposal_id)
             if proposal is None:
                 raise LookupError(f"proposal {proposal_id} not found")
             if proposal.status not in allowed_statuses:
                 raise ValueError("only a submitted YouTube action can be verified")
+            attempt = self._latest_attempt_in_session(session, proposal_id)
+            if attempt is None:
+                raise ValueError("submitted YouTube action has no publish attempt lineage")
+            if attempt_status_of(attempt) not in verifiable_attempt_states:
+                raise ValueError("latest YouTube publish attempt has no submitted payload lineage")
             if not proposal.scheduled_publish_at:
                 raise ValueError("proposal has no assigned daily schedule slot")
             planned = datetime.fromisoformat(proposal.scheduled_publish_at)
             channel = get_channel(session, self.settings.channel_handle)
             self._validate_channel_timestamp(planned, ZoneInfo(channel.timezone))
-            candidate = session.get(CandidateImage, proposal.candidate_image_id)
-            media = session.get(MediaAsset, candidate.media_asset_id) if candidate else None
-            local_image_path = (
-                str(self.settings.resolved_data_dir / media.local_path) if media else ""
+            post, checked_payload_hash = self._current_verification_payload(session, proposal)
+            return post, VerificationLineage(
+                attempt_id=attempt.id,
+                attempt_payload_hash=attempt.payload_hash,
+                attempt_status=attempt_status_of(attempt).value,
+                checked_payload_hash=checked_payload_hash,
             )
-            return PreparedPost(
-                proposal_id=proposal.id,
-                planned_publish_at=proposal.scheduled_publish_at,
-                caption=proposal.final_caption,
-                local_image_path=local_image_path,
-            )
+
+    def _current_verification_payload(
+        self,
+        session: Session,
+        proposal: Proposal,
+    ) -> tuple[PreparedPost, str | None]:
+        candidate = session.get(CandidateImage, proposal.candidate_image_id)
+        media = session.get(MediaAsset, candidate.media_asset_id) if candidate else None
+        local_image_path = str(self.settings.resolved_data_dir / media.local_path) if media else ""
+        image_sha256: str | None = None
+        if media is not None:
+            try:
+                relative_media = Path(media.local_path).relative_to("media")
+                media_root = (self.settings.resolved_data_dir / "media").resolve()
+                image_path = (media_root / relative_media).resolve()
+                if image_path.is_relative_to(media_root) and image_path.is_file():
+                    digest = hashlib.sha256()
+                    with image_path.open("rb") as image_file:
+                        for chunk in iter(lambda: image_file.read(1024 * 1024), b""):
+                            digest.update(chunk)
+                    image_sha256 = digest.hexdigest()
+            except (OSError, ValueError):
+                image_sha256 = None
+        post = PreparedPost(
+            proposal_id=proposal.id,
+            planned_publish_at=proposal.scheduled_publish_at,
+            caption=proposal.final_caption,
+            local_image_path=local_image_path,
+        )
+        if image_sha256 is None and media is not None:
+            # Verification is read-only and does not need the image bytes. When
+            # the local file has been removed after submission, the content hash
+            # recorded for the media asset still binds the checked caption and
+            # schedule slot to the payload that was submitted. Never substitute
+            # the attempt hash itself here: doing so would hide caption or slot
+            # drift exactly when the file needed to recompute it is unavailable.
+            image_sha256 = media.sha256
+        checked_payload_hash = (
+            self._payload_hash(post, image_sha256) if image_sha256 is not None else None
+        )
+        return post, checked_payload_hash
 
     def _publishing_preflight(
         self,
@@ -3188,6 +3413,7 @@ class YouTubeBrowserPublisher:
         kind: str,
         detail: str,
         receipt: BrowserScheduleReceipt | None = None,
+        extra_details: dict[str, object] | None = None,
     ) -> None:
         """Keep a submission outcome that arrived after the attempt was settled.
 
@@ -3198,10 +3424,7 @@ class YouTubeBrowserPublisher:
         if receipt is None:
             outcome = "failure"
         else:
-            outcome_kind = "verification" if kind == "verification" else "receipt"
-            outcome = (
-                f"verified {outcome_kind}" if receipt.verified else f"unverified {outcome_kind}"
-            )
+            outcome = "verified receipt" if receipt.verified else "unverified receipt"
         logger.warning(
             "publish attempt %s was %s when its late %s arrived: %s",
             attempt.id,
@@ -3232,6 +3455,8 @@ class YouTubeBrowserPublisher:
             "outcome": outcome,
             "detail": detail[:2000],
         }
+        if extra_details:
+            details.update(extra_details)
         if receipt is not None:
             details.update(
                 {

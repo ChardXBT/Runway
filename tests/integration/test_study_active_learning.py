@@ -2,15 +2,24 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 from pathlib import Path
 
 import pytest
-from sqlalchemy import func, select
+from sqlalchemy import event, func, select
+from sqlalchemy.orm import Session
 
 from runway.capture.service import CaptureService
 from runway.config import Settings
 from runway.db.base import Database
-from runway.db.models import BlindStudyResponse, PairwisePreference, PostMedia
+from runway.db.models import (
+    BlindStudy,
+    BlindStudyResponse,
+    Channel,
+    PairwisePreference,
+    Post,
+    PostMedia,
+)
 from runway.intelligence.studies import (
     ActiveLearningCase,
     ActiveLearningService,
@@ -49,6 +58,215 @@ def _study_cases(
         )
         for index, media_id in enumerate(source_ids[:count], start=1)
     ]
+
+
+def _add_synthetic_channel(
+    database: Database,
+    *,
+    handle: str,
+    timezone: str,
+) -> int:
+    with database.session() as session:
+        channel = Channel(
+            name=f"Synthetic {handle}",
+            handle=handle,
+            timezone=timezone,
+            default_post_time="10:00",
+            planning_horizon_days=0,
+            duplicate_window_days=180,
+        )
+        session.add(channel)
+        session.flush()
+        return channel.id
+
+
+def _clone_fixture_media_without_source_timestamps(
+    database: Database,
+    *,
+    source_channel_handle: str,
+    target_channel_id: int,
+    count: int,
+) -> list[int]:
+    with database.session() as session:
+        source_channel = session.scalar(
+            select(Channel).where(Channel.handle == source_channel_handle)
+        )
+        assert source_channel is not None
+        rows = session.execute(
+            select(PostMedia.media_asset_id, Post.source_capture_run_id)
+            .join(Post, Post.id == PostMedia.post_id)
+            .where(Post.channel_id == source_channel.id)
+            .order_by(PostMedia.media_asset_id)
+            .limit(count)
+        ).all()
+        assert len(rows) == count
+        media_ids: list[int] = []
+        for index, (media_id, capture_run_id) in enumerate(rows, start=1):
+            post = Post(
+                channel_id=target_channel_id,
+                external_post_id=f"synthetic-missing-time-{target_channel_id}-{index}",
+                permalink=f"https://fixture.local/channels/{target_channel_id}/{index}",
+                post_type="image",
+                caption="Synthetic fixture with a lost source timestamp",
+                displayed_date_text=None,
+                published_at=None,
+                date_precision="unknown",
+                like_count=None,
+                comment_count=None,
+                raw_engagement_json=None,
+                is_published=True,
+                is_training_eligible=False,
+                source_capture_run_id=capture_run_id,
+            )
+            session.add(post)
+            session.flush()
+            session.add(PostMedia(post_id=post.id, media_asset_id=media_id, position=0))
+            media_ids.append(media_id)
+        return media_ids
+
+
+def test_concurrent_identical_blind_study_plans_share_one_study(
+    database: Database,
+    settings: Settings,
+) -> None:
+    CaptureService(database, settings).run_fixture()
+    service = BlindStudyService(database, settings)
+    cases = _study_cases(database, count=4)
+    barrier = threading.Barrier(3)
+
+    def before_flush(session: Session, flush_context: object, instances: object) -> None:
+        if any(isinstance(item, BlindStudy) for item in session.new):
+            barrier.wait(timeout=10)
+
+    event.listen(Session, "before_flush", before_flush)
+    results: list[dict[str, object]] = []
+    errors: list[Exception] = []
+
+    def worker() -> None:
+        try:
+            results.append(
+                service.plan(
+                    cases,
+                    baseline_identity="secret-model-a",
+                    challenger_identity="secret-model-b",
+                    seed=42,
+                )
+            )
+        except Exception as error:
+            errors.append(error)
+
+    threads = [threading.Thread(target=worker) for _ in range(2)]
+    try:
+        for thread in threads:
+            thread.start()
+        barrier.wait(timeout=10)
+        for thread in threads:
+            thread.join(timeout=20)
+    finally:
+        event.remove(Session, "before_flush", before_flush)
+
+    assert all(not thread.is_alive() for thread in threads)
+    assert errors == []
+    assert len(results) == 2
+    assert len({int(result["study_id"]) for result in results}) == 1
+    assert sorted(bool(result["created"]) for result in results) == [False, True]
+
+
+def test_blind_export_is_deterministic_across_synthetic_channels_and_repeat_exports(
+    database: Database,
+    settings: Settings,
+    tmp_path: Path,
+) -> None:
+    CaptureService(database, settings).run_fixture()
+    first_service = BlindStudyService(database, settings)
+    cases = _study_cases(database, count=4)
+    first = first_service.plan(
+        cases,
+        baseline_identity="secret-model-a",
+        challenger_identity="secret-model-b",
+        seed=42,
+    )
+
+    second_channel_id = _add_synthetic_channel(
+        database,
+        handle="SyntheticTwo",
+        timezone="America/Phoenix",
+    )
+    second_settings = settings.model_copy(
+        update={
+            "channel_name": "Synthetic Two",
+            "channel_handle": "SyntheticTwo",
+            "timezone": "America/Phoenix",
+        }
+    )
+    cloned_media_ids = _clone_fixture_media_without_source_timestamps(
+        database,
+        source_channel_handle=settings.channel_handle,
+        target_channel_id=second_channel_id,
+        count=4,
+    )
+    assert cloned_media_ids == [case.media_asset_id for case in cases]
+    with database.session() as session:
+        timestamped_clones = session.scalar(
+            select(func.count(Post.id)).where(
+                Post.channel_id == second_channel_id,
+                Post.published_at.is_not(None),
+            )
+        )
+    assert timestamped_clones == 0
+
+    second_service = BlindStudyService(database, second_settings)
+    reordered_cases = [cases[index] for index in (2, 0, 3, 1)]
+    second = second_service.plan(
+        reordered_cases,
+        baseline_identity="secret-model-a",
+        challenger_identity="secret-model-b",
+        seed=42,
+    )
+    assert first["study_id"] != second["study_id"]
+
+    first_output = tmp_path / "first.json"
+    repeat_output = tmp_path / "repeat.json"
+    second_output = tmp_path / "second.json"
+    first_service.export(int(first["study_id"]), first_output, minimum_cases=4)
+    first_service.export(int(first["study_id"]), repeat_output, minimum_cases=4)
+    second_service.export(int(second["study_id"]), second_output, minimum_cases=4)
+
+    assert first_output.read_bytes() == repeat_output.read_bytes()
+    first_exported = json.loads(first_output.read_text(encoding="utf-8"))
+    second_exported = json.loads(second_output.read_text(encoding="utf-8"))
+    assert [row["case_key"] for row in first_exported["cases"]] == [
+        row["case_key"] for row in second_exported["cases"]
+    ]
+    assert [row["first_caption"] for row in first_exported["cases"]] == [
+        row["first_caption"] for row in second_exported["cases"]
+    ]
+    with pytest.raises(LookupError, match="blind study"):
+        first_service.export(int(second["study_id"]), tmp_path / "wrong.json", minimum_cases=4)
+
+    empty_channel_id = _add_synthetic_channel(
+        database,
+        handle="SyntheticEmpty",
+        timezone="UTC",
+    )
+    assert empty_channel_id != second_channel_id
+    empty_service = BlindStudyService(
+        database,
+        settings.model_copy(
+            update={
+                "channel_name": "Synthetic Empty",
+                "channel_handle": "SyntheticEmpty",
+                "timezone": "UTC",
+            }
+        ),
+    )
+    with pytest.raises(LookupError, match="outside the configured channel"):
+        empty_service.plan(
+            cases[:1],
+            baseline_identity="secret-model-a",
+            challenger_identity="secret-model-b",
+            seed=42,
+        )
 
 
 def test_blind_export_removes_compound_and_nested_provenance_metadata(
@@ -458,3 +676,113 @@ def test_active_learning_prioritizes_uncertainty_and_preserves_diversity(
     assert selections[0]["entity_id"] in {1, 2}
     clusters = [row["rationale"]["diversity_cluster"] for row in selections]
     assert len(set(clusters)) == 3
+
+
+def _active_learning_service_and_batch(
+    database: Database,
+    settings: Settings,
+) -> tuple[ActiveLearningService, int]:
+    service = ActiveLearningService(database, settings)
+    selected = service.select(
+        [
+            ActiveLearningCase(
+                entity_type="fixture",
+                entity_id=1,
+                group_key="group-atomic-export",
+                split="development",
+                target="caption",
+                uncertainty_score=0.9,
+                disagreement_score=0.4,
+                information_gain_score=0.5,
+                diversity_cluster="atomic-export-cluster",
+                reasons=["fixture"],
+                metadata={"scene": "unicode-ü", "nested": {"zero": 0, "empty": []}},
+            )
+        ],
+        target="caption",
+        limit=1,
+        seed=7,
+    )
+    return service, int(selected["batch_id"])
+
+
+def test_active_learning_export_uses_temporary_sibling_then_atomic_rename(
+    database: Database,
+    settings: Settings,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service, batch_id = _active_learning_service_and_batch(database, settings)
+    output = tmp_path / "active-learning.json"
+    replacements: list[tuple[Path, Path]] = []
+    real_replace = os.replace
+
+    def recording_replace(source: object, destination: object) -> None:
+        replacements.append((Path(source), Path(destination)))
+        real_replace(source, destination)
+
+    monkeypatch.setattr(os, "replace", recording_replace)
+    service.export(batch_id, output)
+
+    assert len(replacements) == 1
+    temporary, destination = replacements[0]
+    assert destination == output
+    assert temporary.parent == output.parent
+    assert temporary != output
+    assert temporary.name.endswith(".tmp")
+    assert not temporary.exists()
+    exported = json.loads(output.read_text(encoding="utf-8"))
+    assert exported["batch_id"] == batch_id
+    assert str(exported["exported_at"]).endswith("+00:00")
+    assert exported["selections"][0]["rationale"]["metadata"]["scene"] == "unicode-ü"
+
+
+@pytest.mark.parametrize("has_existing_export", [False, True])
+def test_active_learning_export_interruption_cannot_leave_partial_final_export(
+    database: Database,
+    settings: Settings,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    has_existing_export: bool,
+) -> None:
+    service, batch_id = _active_learning_service_and_batch(database, settings)
+    output = tmp_path / "active-learning.json"
+    if has_existing_export:
+        output.write_text("complete prior export\n", encoding="utf-8")
+
+    def interrupted_replace(source: object, destination: object) -> None:
+        raise OSError("simulated interruption")
+
+    monkeypatch.setattr(os, "replace", interrupted_replace)
+    with pytest.raises(OSError, match="simulated interruption"):
+        service.export(batch_id, output)
+
+    if has_existing_export:
+        assert output.read_text(encoding="utf-8") == "complete prior export\n"
+    else:
+        assert not output.exists()
+    temporary_leftovers = [path for path in tmp_path.iterdir() if path != output and path.is_file()]
+    assert temporary_leftovers == []
+
+
+def test_active_learning_export_overwrite_preserves_nested_unicode_content(
+    database: Database,
+    settings: Settings,
+    tmp_path: Path,
+) -> None:
+    service, batch_id = _active_learning_service_and_batch(database, settings)
+    output = tmp_path / "nested" / "active-learning.json"
+    output.parent.mkdir()
+    output.write_text("stale partial export\n", encoding="utf-8")
+
+    service.export(batch_id, output)
+
+    raw = output.read_text(encoding="utf-8")
+    assert raw != "stale partial export\n"
+    exported = json.loads(raw)
+    assert exported["batch_id"] == batch_id
+    assert exported["selections"][0]["rationale"]["metadata"] == {
+        "scene": "unicode-ü",
+        "nested": {"zero": 0, "empty": []},
+    }
+    assert "unicode-ü" in raw
