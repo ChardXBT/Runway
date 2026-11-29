@@ -138,3 +138,109 @@ def test_tuning_is_reproducible_and_holdout_can_run_only_once(
             holdout,
             winning_weights=DEFAULT_WEIGHTS,
         )
+
+
+def test_legacy_blind_export_uses_atomic_sibling_and_overwrites_deterministically(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+
+    repository = DatasetRepository()
+    output = tmp_path / "legacy-blind.json"
+    replacements: list[tuple[Path, Path]] = []
+    real_replace = os.replace
+
+    def recording_replace(source: object, destination: object) -> None:
+        replacements.append((Path(source), Path(destination)))
+        real_replace(source, destination)
+
+    monkeypatch.setattr(os, "replace", recording_replace)
+    repository.export_blind_review(output, seed=20260718)
+    first = output.read_bytes()
+    output.write_text("stale partial export\n", encoding="utf-8")
+    repository.export_blind_review(output, seed=20260718)
+
+    assert output.read_bytes() == first
+    assert json.loads(first.decode("utf-8"))["seed"] == 20260718
+    assert replacements
+    for temporary, destination in replacements:
+        assert temporary.parent == output.parent
+        assert temporary != output
+        assert destination == output
+        assert not temporary.exists()
+    leftovers = [path for path in tmp_path.iterdir() if path != output]
+    assert leftovers == []
+
+
+@pytest.mark.parametrize("has_existing_export", [False, True])
+def test_legacy_blind_export_interruption_preserves_final_path(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    has_existing_export: bool,
+) -> None:
+    import os
+
+    repository = DatasetRepository()
+    output = tmp_path / "legacy-blind.json"
+    if has_existing_export:
+        output.write_text("complete prior export\n", encoding="utf-8")
+
+    def interrupted_replace(source: object, destination: object) -> None:
+        raise OSError("simulated interruption")
+
+    monkeypatch.setattr(os, "replace", interrupted_replace)
+    with pytest.raises(OSError, match="simulated interruption"):
+        repository.export_blind_review(output, seed=20260718)
+
+    if has_existing_export:
+        assert output.read_text(encoding="utf-8") == "complete prior export\n"
+    else:
+        assert not output.exists()
+    assert [path for path in tmp_path.iterdir() if path != output] == []
+
+
+@pytest.mark.parametrize("has_existing_export", [False, True])
+def test_legacy_blind_export_write_interruption_cleans_temporary_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    has_existing_export: bool,
+) -> None:
+    import os
+
+    repository = DatasetRepository()
+    output = tmp_path / "legacy-blind.json"
+    if has_existing_export:
+        output.write_text("complete prior export\n", encoding="utf-8")
+
+    class InterruptedWriter:
+        def __init__(self, descriptor: int) -> None:
+            self.descriptor = descriptor
+            self.closed = False
+
+        def __enter__(self) -> InterruptedWriter:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            self.close()
+
+        def write(self, content: str) -> int:
+            raise OSError("simulated write interruption")
+
+        def close(self) -> None:
+            if not self.closed:
+                os.close(self.descriptor)
+                self.closed = True
+
+    def interrupted_fdopen(descriptor: int, *args: object, **kwargs: object) -> InterruptedWriter:
+        return InterruptedWriter(descriptor)
+
+    monkeypatch.setattr(os, "fdopen", interrupted_fdopen)
+    with pytest.raises(OSError, match="simulated write interruption"):
+        repository.export_blind_review(output, seed=20260718)
+
+    if has_existing_export:
+        assert output.read_text(encoding="utf-8") == "complete prior export\n"
+    else:
+        assert not output.exists()
+    assert [path for path in tmp_path.iterdir() if path != output] == []
