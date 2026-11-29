@@ -9,6 +9,7 @@ from typing import Literal, cast
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from runway.captions.feature_snapshots import (
@@ -357,7 +358,19 @@ class BlindStudyService:
                 response_count=0,
             )
             session.add(study)
-            session.flush()
+            try:
+                session.flush()
+            except IntegrityError as error:
+                if "blind_studies.study_key" not in str(error.orig):
+                    raise
+                session.rollback()
+                existing = session.scalar(
+                    select(BlindStudy).where(BlindStudy.study_key == study_key).limit(1)
+                )
+                if existing is None:
+                    raise
+                existing_id = int(existing.id)
+                return self.status(existing_id) | {"created": False}
             prepared: list[tuple[str, BlindStudyCasePlan, bool]] = []
             for case in cases:
                 baseline_first = (

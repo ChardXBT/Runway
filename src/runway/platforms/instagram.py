@@ -204,6 +204,9 @@ class InstagramProvider(PlatformProvider):
             }
         )
 
+    def supports_revocation(self) -> bool:
+        return False
+
     def revoke(self, token: TokenSet) -> bool:
         return False
 

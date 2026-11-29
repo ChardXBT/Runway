@@ -5127,10 +5127,38 @@
           },
           {
             "default": null,
+            "name": "heartbeat_at",
+            "nullable": true,
+            "primary_key": 0,
+            "type": "DATETIME"
+          },
+          {
+            "default": null,
             "name": "id",
             "nullable": false,
             "primary_key": 1,
             "type": "INTEGER"
+          },
+          {
+            "default": null,
+            "name": "lease_expires_at",
+            "nullable": true,
+            "primary_key": 0,
+            "type": "DATETIME"
+          },
+          {
+            "default": "'0'",
+            "name": "lease_version",
+            "nullable": false,
+            "primary_key": 0,
+            "type": "INTEGER"
+          },
+          {
+            "default": null,
+            "name": "owner_token",
+            "nullable": true,
+            "primary_key": 0,
+            "type": "VARCHAR(128)"
           },
           {
             "default": null,
@@ -5196,6 +5224,13 @@
               "channel_id"
             ],
             "name": "ix_generation_runs_channel_id",
+            "unique": false
+          },
+          {
+            "columns": [
+              "lease_expires_at"
+            ],
+            "name": "ix_generation_runs_lease_expires_at",
             "unique": false
           },
           {
@@ -6315,6 +6350,98 @@
           }
         ],
         "unique_constraints": []
+      },
+      "lineup_slot_claims": {
+        "check_constraints": [],
+        "columns": [
+          {
+            "default": null,
+            "name": "channel_id",
+            "nullable": false,
+            "primary_key": 0,
+            "type": "INTEGER"
+          },
+          {
+            "default": null,
+            "name": "created_at",
+            "nullable": false,
+            "primary_key": 0,
+            "type": "DATETIME"
+          },
+          {
+            "default": null,
+            "name": "id",
+            "nullable": false,
+            "primary_key": 1,
+            "type": "INTEGER"
+          },
+          {
+            "default": null,
+            "name": "proposal_id",
+            "nullable": false,
+            "primary_key": 0,
+            "type": "INTEGER"
+          },
+          {
+            "default": null,
+            "name": "scheduled_publish_at",
+            "nullable": false,
+            "primary_key": 0,
+            "type": "VARCHAR(40)"
+          },
+          {
+            "default": null,
+            "name": "slot_date",
+            "nullable": false,
+            "primary_key": 0,
+            "type": "DATE"
+          },
+          {
+            "default": null,
+            "name": "updated_at",
+            "nullable": false,
+            "primary_key": 0,
+            "type": "DATETIME"
+          }
+        ],
+        "foreign_keys": [
+          {
+            "columns": [
+              "channel_id"
+            ],
+            "ondelete": null,
+            "referred_columns": [
+              "id"
+            ],
+            "referred_table": "channels"
+          },
+          {
+            "columns": [
+              "proposal_id"
+            ],
+            "ondelete": null,
+            "referred_columns": [
+              "id"
+            ],
+            "referred_table": "proposals"
+          }
+        ],
+        "indexes": [],
+        "unique_constraints": [
+          {
+            "columns": [
+              "channel_id",
+              "slot_date"
+            ],
+            "name": "uq_lineup_slot_channel_date"
+          },
+          {
+            "columns": [
+              "proposal_id"
+            ],
+            "name": "uq_lineup_slot_proposal"
+          }
+        ]
       },
       "media_assets": {
         "check_constraints": [],
@@ -9389,6 +9516,14 @@
             ],
             "name": "ix_publish_attempts_status",
             "unique": false
+          },
+          {
+            "columns": [
+              "proposal_id",
+              "publisher"
+            ],
+            "name": "uq_publish_attempts_live_proposal_publisher",
+            "unique": true
           }
         ],
         "unique_constraints": [
@@ -10467,10 +10602,38 @@
           },
           {
             "default": null,
+            "name": "heartbeat_at",
+            "nullable": true,
+            "primary_key": 0,
+            "type": "DATETIME"
+          },
+          {
+            "default": null,
             "name": "id",
             "nullable": false,
             "primary_key": 1,
             "type": "INTEGER"
+          },
+          {
+            "default": null,
+            "name": "lease_expires_at",
+            "nullable": true,
+            "primary_key": 0,
+            "type": "DATETIME"
+          },
+          {
+            "default": "'0'",
+            "name": "lease_version",
+            "nullable": false,
+            "primary_key": 0,
+            "type": "INTEGER"
+          },
+          {
+            "default": null,
+            "name": "owner_token",
+            "nullable": true,
+            "primary_key": 0,
+            "type": "VARCHAR(128)"
           },
           {
             "default": null,
@@ -10543,6 +10706,13 @@
               "channel_id"
             ],
             "name": "ix_search_runs_channel_id",
+            "unique": false
+          },
+          {
+            "columns": [
+              "lease_expires_at"
+            ],
+            "name": "ix_search_runs_lease_expires_at",
             "unique": false
           },
           {
@@ -11105,6 +11275,13 @@
           },
           {
             "default": null,
+            "name": "heartbeat_at",
+            "nullable": true,
+            "primary_key": 0,
+            "type": "DATETIME"
+          },
+          {
+            "default": null,
             "name": "id",
             "nullable": false,
             "primary_key": 1,
@@ -11116,6 +11293,27 @@
             "nullable": false,
             "primary_key": 0,
             "type": "INTEGER"
+          },
+          {
+            "default": null,
+            "name": "lease_expires_at",
+            "nullable": true,
+            "primary_key": 0,
+            "type": "DATETIME"
+          },
+          {
+            "default": "'0'",
+            "name": "lease_version",
+            "nullable": false,
+            "primary_key": 0,
+            "type": "INTEGER"
+          },
+          {
+            "default": null,
+            "name": "owner_token",
+            "nullable": true,
+            "primary_key": 0,
+            "type": "VARCHAR(128)"
           },
           {
             "default": null,
@@ -11175,10 +11373,24 @@
           },
           {
             "columns": [
+              "lease_expires_at"
+            ],
+            "name": "ix_sync_runs_lease_expires_at",
+            "unique": false
+          },
+          {
+            "columns": [
               "status"
             ],
             "name": "ix_sync_runs_status",
             "unique": false
+          },
+          {
+            "columns": [
+              "account_id"
+            ],
+            "name": "ux_sync_runs_account_running",
+            "unique": true
           }
         ],
         "unique_constraints": []
@@ -11186,7 +11398,8 @@
     }
   },
   "contract_version": "runway-schema-contract-v1",
-  "fingerprint": "b70dadf3387170f628f8f1f280e0ac05b7063d60c99d379fe249864add4732be",
-  "migration": "0012_creator_platforms",
-  "table_count": 66
+"fingerprint": "281eec60d13418616ab6dcca1b75bd6223ae737776002ab357aab57504c01de0",
+  "migration": "0015_lineup_slot_claims",
+  "table_count": 67
+
 }
