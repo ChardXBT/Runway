@@ -88,6 +88,6 @@ def test_existing_schema_upgrade_and_rollback_preserve_catalogue(
         assert connection.execute(text("SELECT count(*) FROM posts")).scalar_one() == post_count
         assert (
             connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-            == "0013_publish_attempt_live_singleton"
+            == "0015_lineup_slot_claims"
         )
     upgraded_engine.dispose()

@@ -281,6 +281,9 @@ class PlatformProvider(ABC):
     @abstractmethod
     def refresh(self, token: TokenSet) -> TokenSet: ...
 
+    def supports_revocation(self) -> bool:
+        return True
+
     @abstractmethod
     def revoke(self, token: TokenSet) -> bool: ...
 

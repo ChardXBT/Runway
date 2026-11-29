@@ -2,8 +2,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
-import tempfile
 from collections import Counter, defaultdict
 from datetime import UTC, datetime
 from pathlib import Path
@@ -11,6 +9,7 @@ from typing import Literal, cast
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from runway.captions.feature_snapshots import (
@@ -41,6 +40,7 @@ from runway.db.models import (
     utcnow,
 )
 from runway.db.repositories import get_channel
+from runway.intelligence.atomic_export import write_text_atomically
 from runway.intelligence.embeddings import configuration_hash
 
 StudySplit = Literal["development", "tuning", "final_holdout"]
@@ -359,7 +359,19 @@ class BlindStudyService:
                 response_count=0,
             )
             session.add(study)
-            session.flush()
+            try:
+                session.flush()
+            except IntegrityError as error:
+                if "blind_studies.study_key" not in str(error.orig):
+                    raise
+                session.rollback()
+                existing = session.scalar(
+                    select(BlindStudy).where(BlindStudy.study_key == study_key).limit(1)
+                )
+                if existing is None:
+                    raise
+                existing_id = int(existing.id)
+                return self.status(existing_id) | {"created": False}
             prepared: list[tuple[str, BlindStudyCasePlan, bool]] = []
             for case in cases:
                 baseline_first = (
@@ -488,19 +500,11 @@ class BlindStudyService:
         ):
             if forbidden and (forbidden in serialized or _json_contains_text(payload, forbidden)):
                 raise RuntimeError("blind export would reveal hidden model provenance")
-        output.parent.mkdir(parents=True, exist_ok=True)
-        descriptor, temporary_name = tempfile.mkstemp(
-            dir=output.parent,
-            prefix="blind-review-",
-            suffix=".tmp",
+        write_text_atomically(
+            output,
+            serialized + "\n",
+            temporary_prefix="blind-review-",
         )
-        try:
-            with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-                handle.write(serialized + "\n")
-            os.replace(temporary_name, output)
-        except BaseException:
-            Path(temporary_name).unlink(missing_ok=True)
-            raise
         with self.database.session() as session:
             loaded = session.get(BlindStudy, study.id)
             if loaded is not None and loaded.status == "planned":
@@ -1121,10 +1125,10 @@ class ActiveLearningService:
     def export(self, batch_id: int, output: Path) -> Path:
         payload = self.status(batch_id)
         payload["exported_at"] = datetime.now(UTC).isoformat()
-        output.parent.mkdir(parents=True, exist_ok=True)
-        output.write_text(
+        write_text_atomically(
+            output,
             json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
-            encoding="utf-8",
+            temporary_prefix="active-learning-",
         )
         return output
 
