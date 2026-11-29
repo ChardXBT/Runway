@@ -1,7 +1,7 @@
 """Add database-backed Lineup slot claims.
 
-Revision ID: 0013_lineup_slot_claims
-Revises: 0012_creator_platforms
+Revision ID: 0015_lineup_slot_claims
+Revises: 0014_job_ownership_leases
 """
 
 from __future__ import annotations
@@ -13,8 +13,8 @@ import sqlalchemy as sa
 
 from alembic import op
 
-revision = "0013_lineup_slot_claims"
-down_revision = "0012_creator_platforms"
+revision = "0015_lineup_slot_claims"
+down_revision = "0014_job_ownership_leases"
 branch_labels = None
 depends_on = None
 

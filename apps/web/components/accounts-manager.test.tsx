@@ -101,6 +101,13 @@ describe("AccountsManager", () => {
     expect(screen.getByRole("alert")).toHaveTextContent(/declined/);
   });
 
+  it("maps token storage failure to human copy", () => {
+    render(
+      <AccountsManager data={baseData} connected={null} errorCode="token_storage_failed" />,
+    );
+    expect(screen.getByRole("alert")).toHaveTextContent(/could not store the authorization token/);
+  });
+
   it("shows a success notice for ?connected=", () => {
     render(
       <AccountsManager data={baseData} connected="youtube" errorCode={null} />,
@@ -169,9 +176,28 @@ describe("AccountsManager", () => {
     }
   });
 
+  async function completeDisconnect(payload: unknown) {
+    fetchMock.mockResolvedValueOnce(jsonResponse(payload));
+    render(<AccountsManager data={baseData} connected={null} errorCode={null} />);
+    fireEvent.click(screen.getByRole("button", { name: "Disconnect" }));
+    fireEvent.click(screen.getByRole("button", { name: "Confirm disconnect" }));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+  }
+
+  function disconnectPayload(overrides: Record<string, unknown>) {
+    return {
+      account_id: 7,
+      status: "disconnected",
+      local_disconnect: "completed",
+      local_token_deleted: true,
+      provider_revocation: "revoked",
+      ...overrides,
+    };
+  }
+
   it("requires a second click to disconnect", async () => {
     fetchMock.mockResolvedValueOnce(
-      jsonResponse({ account_id: 7, status: "disconnected" }),
+      jsonResponse(disconnectPayload({ provider_revocation: "unsupported" })),
     );
     render(<AccountsManager data={baseData} connected={null} errorCode={null} />);
     const button = screen.getByRole("button", { name: "Disconnect" });
@@ -183,8 +209,37 @@ describe("AccountsManager", () => {
     await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
     expect(fetchMock.mock.calls[0][0]).toContain("/accounts/7/disconnect");
     await waitFor(() =>
-      expect(screen.getByText(/Account disconnected/)).toBeInTheDocument(),
+      expect(screen.getByText(/Provider revocation is not supported/)).toBeInTheDocument(),
     );
+  });
+
+  it("reports revoked provider access and local token deletion", async () => {
+    await completeDisconnect(disconnectPayload({}));
+    const message = await screen.findByText(/Provider access was revoked/);
+    expect(message).toHaveTextContent(/Local token was deleted/);
+  });
+
+  it("does not claim local removal when deletion is unconfirmed", async () => {
+    await completeDisconnect(
+      disconnectPayload({ provider_revocation: "failed", local_token_deleted: false }),
+    );
+    const message = await screen.findByText(/Provider revocation failed/);
+    expect(message).toHaveTextContent(/Local token deletion was not confirmed/);
+    expect(message).not.toHaveTextContent(/local access was removed/);
+  });
+
+  it("explains local-only disconnects without inventing provider revocation", async () => {
+    await completeDisconnect(
+      disconnectPayload({ provider_revocation: "local_only", local_token_deleted: false }),
+    );
+    const message = await screen.findByText(/No provider token was available to revoke/);
+    expect(message).toHaveTextContent(/Local token deletion was not confirmed/);
+  });
+
+  it("rejects an incomplete disconnect payload instead of inventing an outcome", async () => {
+    await completeDisconnect({ account_id: 7, status: "disconnected" });
+    expect(await screen.findByText(/unexpected response/)).toBeInTheDocument();
+    expect(screen.queryByText(/Provider access was revoked/)).not.toBeInTheDocument();
   });
 
   it("hides connect actions in mock mode and labels demo accounts", () => {
