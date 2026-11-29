@@ -20,6 +20,7 @@ from runway.db.job_leases import (
     finish_owned_run,
     lease_claim_fields,
     new_owner_token,
+    owned_run_fence,
     update_owned_run,
 )
 from runway.db.models import (
@@ -267,6 +268,7 @@ class DiscoveryService:
                 try:
                     hard_rejected = await self._process_result(
                         run_id,
+                        owner_token,
                         result,
                         archive_fingerprints,
                     )
@@ -477,6 +479,7 @@ class DiscoveryService:
     async def _process_result(
         self,
         run_id: int,
+        owner_token: str,
         result: ImageSearchResult,
         archive_fingerprints: list[tuple[str, str, int]] | None = None,
     ) -> bool:
@@ -530,6 +533,8 @@ class DiscoveryService:
         )
 
         with self.database.session() as session:
+            if not owned_run_fence(session, SearchRun, run_id, owner_token):
+                raise LeaseLost(f"search run {run_id} lease is no longer owned")
             asset = session.scalar(
                 select(MediaAsset).where(MediaAsset.sha256 == features.sha256).limit(1)
             )

@@ -26,6 +26,7 @@ from runway.db.job_leases import (
     finish_owned_run,
     lease_claim_fields,
     new_owner_token,
+    owned_run_fence,
     run_lease_expired,
     update_owned_run,
 )
@@ -266,6 +267,8 @@ class ProposalService:
                     if remaining_candidates:
                         backup_ids = [value.id for value in remaining_candidates[:2]]
                     with self.database.session() as session:
+                        if not owned_run_fence(session, GenerationRun, run_id, owner_token):
+                            raise LeaseLost(f"generation run {run_id} lease is no longer owned")
                         current = session.get(CandidateImage, candidate.id)
                         if current is None or current.hard_rejection_reason:
                             raise ValueError(f"candidate {candidate.id} became unavailable")
