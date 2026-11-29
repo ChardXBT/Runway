@@ -16,14 +16,22 @@ def _config(settings: Settings) -> Config:
     return config
 
 
-def test_0016_adds_and_rolls_back_reconnect_account_binding(tmp_path: Path) -> None:
-    settings = Settings(data_dir=tmp_path / "migration-data")
-    settings.database_path.parent.mkdir(parents=True, exist_ok=True)
-    config = _config(settings)
-    command.upgrade(config, "0015_lineup_slot_claims")
-
-    engine = create_engine(settings.database_url)
+def _seed_pre_0016_schema(database_url: str) -> None:
+    engine = create_engine(database_url)
     with engine.begin() as connection:
+        connection.execute(text("CREATE TABLE alembic_version (version_num VARCHAR(32) NOT NULL)"))
+        connection.execute(
+            text("INSERT INTO alembic_version (version_num) VALUES ('0015_lineup_slot_claims')")
+        )
+        connection.execute(
+            text(
+                "CREATE TABLE oauth_states ("
+                "id INTEGER PRIMARY KEY, platform VARCHAR(20) NOT NULL, "
+                "state VARCHAR(128) NOT NULL UNIQUE, code_verifier TEXT, "
+                "redirect_uri TEXT NOT NULL, created_at DATETIME NOT NULL, "
+                "expires_at DATETIME NOT NULL, consumed_at DATETIME)"
+            )
+        )
         connection.execute(
             text(
                 "INSERT INTO oauth_states (platform, state, code_verifier, redirect_uri, "
@@ -33,6 +41,13 @@ def test_0016_adds_and_rolls_back_reconnect_account_binding(tmp_path: Path) -> N
             )
         )
     engine.dispose()
+
+
+def test_0016_adds_and_rolls_back_reconnect_account_binding(tmp_path: Path) -> None:
+    settings = Settings(data_dir=tmp_path / "migration-data")
+    settings.database_path.parent.mkdir(parents=True, exist_ok=True)
+    config = _config(settings)
+    _seed_pre_0016_schema(settings.database_url)
 
     command.upgrade(config, "head")
     engine = create_engine(settings.database_url)
