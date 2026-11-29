@@ -954,7 +954,24 @@ class ActiveLearningService:
                 selection_count=len(selected),
             )
             session.add(batch)
-            session.flush()
+            try:
+                session.flush()
+            except IntegrityError as error:
+                detail = str(error.orig or error)
+                if (
+                    "uq_active_learning_batch_key" not in detail
+                    and "active_learning_batches.batch_key" not in detail
+                ):
+                    raise
+                session.rollback()
+                existing = session.scalar(
+                    select(ActiveLearningBatch)
+                    .where(ActiveLearningBatch.batch_key == batch_key)
+                    .limit(1)
+                )
+                if existing is None:
+                    raise
+                return self.status(existing.id) | {"created": False}
             for rank, case in enumerate(selected, start=1):
                 base = self._base_priority(case, cluster_frequency)
                 diversity = 1.0 / cluster_frequency[case.diversity_cluster]
