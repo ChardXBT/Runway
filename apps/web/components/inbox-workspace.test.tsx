@@ -314,5 +314,6 @@ describe("InboxWorkspace", () => {
       ).toBeInTheDocument(),
     );
     expect(screen.queryByText("Reply posted and verified.")).toBeNull();
+    expect(screen.getAllByText("Needs verification").length).toBeGreaterThan(0);
   });
 });

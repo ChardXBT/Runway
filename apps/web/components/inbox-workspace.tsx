@@ -23,11 +23,11 @@ import type {
   PlatformKind,
 } from "@/lib/types";
 
-const STATUSES = ["", "new", "read", "answered", "escalated", "ignored"];
+const STATUSES = ["", "new", "read", "needs_verification", "answered", "escalated", "ignored"];
 const PAGE_SIZE = 50;
 
 function statusLabel(status: string) {
-  return status.charAt(0).toUpperCase() + status.slice(1);
+  return (status.charAt(0).toUpperCase() + status.slice(1)).replaceAll("_", " ");
 }
 
 export function InboxWorkspace({
@@ -375,15 +375,16 @@ export function InboxWorkspace({
                 key={detail.comment.id}
                 detail={detail}
                 account={accountById.get(detail.comment.account_id)}
-                onStatusChange={(status) =>
+                onStatusChange={(status, hasOwnerReply) =>
                   setOverrides((current) => ({
                     ...current,
                     [detail.comment.id]: {
                       status,
                       has_owner_reply:
-                        status === "answered"
+                        hasOwnerReply ??
+                        (status === "answered"
                           ? true
-                          : detail.comment.has_owner_reply,
+                          : detail.comment.has_owner_reply),
                     },
                   }))
                 }
@@ -406,7 +407,7 @@ function CommentDetail({
 }: {
   detail: InboxDetail;
   account: AccountView | undefined;
-  onStatusChange: (status: string) => void;
+  onStatusChange: (status: string, hasOwnerReply?: boolean) => void;
   onDetailChange: (detail: InboxDetail) => void;
 }) {
   const comment = detail.comment;
@@ -522,6 +523,17 @@ function CommentDetail({
           tone: "warning",
           message: `Runway could not confirm the reply. Check on ${platformName} before retrying.`,
         });
+        if (comment.status !== "answered") {
+          onDetailChange({
+            ...detail,
+            comment: {
+              ...comment,
+              status: "needs_verification",
+              has_owner_reply: false,
+            },
+          });
+          onStatusChange("needs_verification", false);
+        }
       }
       setConfirmSend(false);
     } catch (err) {
