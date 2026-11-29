@@ -143,6 +143,72 @@ def _insert_connected_account(database: Database, token_ref: str) -> int:
         return account.id
 
 
+def test_alternate_accounts_connect_at_fixture_scale_with_isolated_tokens(oauth_env) -> None:
+    count = 8
+    with TestClient(oauth_env.app, base_url="http://127.0.0.1:8000") as web:
+        for index in range(count):
+            oauth_env.provider_state.update(
+                external_account_id=f"UCalt{index}",
+                access_token=f"access-alt-{index}",
+                refresh_token=f"refresh-alt-{index}",
+            )
+            response = _complete_connect(web)
+            assert response.status_code == 303
+            assert "/accounts?connected=youtube" in response.headers["location"]
+
+    with oauth_env.database.session() as session:
+        rows = session.scalars(select(ConnectedAccount).order_by(ConnectedAccount.id)).all()
+    assert len(rows) == count
+    assert {row.external_account_id for row in rows} == {f"UCalt{index}" for index in range(count)}
+    assert len({row.token_ref for row in rows}) == count
+    store = TokenStore(oauth_env.settings.resolved_data_dir / "secrets")
+    tokens = [store.load(row.token_ref).access_token for row in rows]
+    assert sorted(tokens) == sorted(f"access-alt-{index}" for index in range(count))
+
+
+def test_reconnecting_one_alternate_account_leaves_the_other_token_intact(oauth_env) -> None:
+    with TestClient(oauth_env.app, base_url="http://127.0.0.1:8000") as web:
+        oauth_env.provider_state.update(external_account_id="UCfirst", access_token="access-first")
+        assert _complete_connect(web).status_code == 303
+        first = _single_account(oauth_env.database)
+        first_ref = first.token_ref
+        oauth_env.provider_state.update(
+            external_account_id="UCsecond", access_token="access-second"
+        )
+        assert _complete_connect(web).status_code == 303
+
+        # The browser is still on the second account. Reconnecting the first row must fail
+        # closed before the second row or either token is touched.
+        oauth_env.provider_state.update(access_token="access-second-renewed")
+        wrong = _complete_reconnect(web, first.id)
+        assert wrong.status_code == 303
+        assert "/accounts?error=wrong_account" in wrong.headers["location"]
+        with oauth_env.database.session() as session:
+            rows = session.scalars(select(ConnectedAccount).order_by(ConnectedAccount.id)).all()
+        assert len(rows) == 2
+        store = TokenStore(oauth_env.settings.resolved_data_dir / "secrets")
+        first_row = next(row for row in rows if row.external_account_id == "UCfirst")
+        second_row = next(row for row in rows if row.external_account_id == "UCsecond")
+        assert first_row.token_ref == first_ref
+        assert store.load(first_row.token_ref).access_token == "access-first"
+        assert store.load(second_row.token_ref).access_token == "access-second"
+
+        oauth_env.provider_state.update(
+            external_account_id="UCfirst", access_token="access-first-renewed"
+        )
+        response = _complete_reconnect(web, first.id)
+        assert response.status_code == 303
+        assert "/accounts?connected=youtube" in response.headers["location"]
+
+    with oauth_env.database.session() as session:
+        rows = session.scalars(select(ConnectedAccount).order_by(ConnectedAccount.id)).all()
+    first_row = next(row for row in rows if row.external_account_id == "UCfirst")
+    second_row = next(row for row in rows if row.external_account_id == "UCsecond")
+    assert first_row.token_ref != first_ref
+    assert store.load(first_row.token_ref).access_token == "access-first-renewed"
+    assert store.load(second_row.token_ref).access_token == "access-second"
+
+
 def test_interrupted_token_write_does_not_create_a_connected_account(
     oauth_env, monkeypatch: pytest.MonkeyPatch
 ) -> None:
