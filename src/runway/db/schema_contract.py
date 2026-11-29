@@ -16,6 +16,24 @@ def _string_list(value: object) -> list[str]:
     return [str(item) for item in value]
 
 
+def _normalized_sql_text(value: object) -> str | None:
+    if value is None:
+        return None
+    return " ".join(str(value).split())
+
+
+def _index_where_clause(index: object) -> str | None:
+    if not isinstance(index, dict):
+        return None
+    options = index.get("dialect_options")
+    if not isinstance(options, dict):
+        return None
+    where = options.get("sqlite_where")
+    if where is None and isinstance(options.get("sqlite"), dict):
+        where = options["sqlite"].get("where")
+    return _normalized_sql_text(where)
+
+
 def _normalized_default(value: object) -> str | None:
     if value is None:
         return None
@@ -70,6 +88,7 @@ def normalized_schema(engine: Engine) -> dict[str, object]:
                     "name": str(index.get("name") or ""),
                     "columns": _string_list(index.get("column_names")),
                     "unique": bool(index.get("unique", False)),
+                    "where": _index_where_clause(index),
                 }
                 for index in inspector.get_indexes(table)
             ),
