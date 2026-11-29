@@ -9996,6 +9996,13 @@
           },
           {
             "default": null,
+            "name": "claimed_at",
+            "nullable": true,
+            "primary_key": 0,
+            "type": "DATETIME"
+          },
+          {
+            "default": null,
             "name": "completed_at",
             "nullable": true,
             "primary_key": 0,
@@ -11459,7 +11466,7 @@
     }
   },
   "contract_version": "runway-schema-contract-v1",
-  "fingerprint": "4785236ded5d35cd4d634db91b82bdde89af99663f6a1cf50499902d62dcb1e8",
-  "migration": "0016_publisher_browser_lease",
+  "fingerprint": "5cfb11651470bc3c0f5b115628a2c1cecbc82af93b46116612c0669f534ffd67",
+  "migration": "0017_publisher_browser_lease",
   "table_count": 68
 }
