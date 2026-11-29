@@ -422,6 +422,17 @@ class PublishAttempt(Base):
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
+class PublisherBrowserLease(Base):
+    __tablename__ = "publisher_browser_leases"
+
+    publisher: Mapped[str] = mapped_column(String(80), primary_key=True)
+    owner_token: Mapped[str] = mapped_column(String(128))
+    attempt_id: Mapped[int | None] = mapped_column(ForeignKey("publish_attempts.id"))
+    acquired_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    heartbeat_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    expires_at_epoch: Mapped[float] = mapped_column(Float)
+
+
 class ModelRun(Base):
     __tablename__ = "model_runs"
 
@@ -594,6 +605,7 @@ class RepresentationSetItem(Base):
         ForeignKey("representation_records.id"), index=True
     )
     attempts: Mapped[int] = mapped_column(Integer, default=0)
+    claimed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     error_summary: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
