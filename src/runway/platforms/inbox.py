@@ -384,8 +384,9 @@ class InboxService:
                     delivery_unknown=True,
                 ) from exc
             if isinstance(exc, ProviderError):
-                # API 层直接读取 detail；服务出口统一脱敏，确保 mock 或真实
-                # provider 回显的精确令牌材料都不会随响应泄出。
+                # The API layer reads detail verbatim into the response; the
+                # service exit point sanitizes uniformly so exact token material
+                # echoed by mock or real providers never leaves with the response.
                 raise ProviderError(
                     safe_error_summary(exc, sensitive_values=sensitive),
                     retryable=exc.retryable,
