@@ -591,6 +591,7 @@ def _mark_attempt_stale_submitting(
         attempt = session.get(PublishAttempt, attempt_id)
         assert attempt is not None
         attempt.status = "submitting"
+        attempt.completed_at = None
         attempt.submitted_at = stale
         attempt.completed_at = None
         proposal = session.get(Proposal, proposal_id)
@@ -4216,7 +4217,12 @@ async def test_manual_verification_evidence_cannot_settle_a_replacement_attempt(
 ) -> None:
     proposal_id = await _scheduled_proposal(database, settings)
     authorized = _authorized_settings(settings)
-    original_adapter = _ControlledFailureScheduleAdapter()
+    original_adapter = _BlockingScheduleAdapter()
+    original_adapter.schedule_receipt = BrowserScheduleReceipt(
+        submitted=True,
+        verified=False,
+        detail="Original submission may have succeeded; verification was inconclusive.",
+    )
     publisher = YouTubeBrowserPublisher(database, authorized, original_adapter)
     queued = publisher.queue_attempt(proposal_id)
     original_attempt_id = int(queued["id"])
@@ -4240,15 +4246,22 @@ async def test_manual_verification_evidence_cannot_settle_a_replacement_attempt(
         screenshot_paths=["manual-evidence.png"],
         detail="Manual verification evidence for the original payload.",
     )
-    original_submission.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await original_submission
+    original_adapter.release_schedule.set()
+    original_result = await original_submission
+    assert original_result.status == "publish_unverified"
     verification_publisher = YouTubeBrowserPublisher(database, authorized, adapter)
     verification_task = asyncio.create_task(
         verification_publisher.verify_scheduled_post(proposal_id)
     )
     await asyncio.wait_for(adapter.verify_started.wait(), timeout=5)
 
+    with database.session() as session:
+        original = session.get(PublishAttempt, original_attempt_id)
+        proposal = session.get(Proposal, proposal_id)
+        assert original is not None and proposal is not None
+        original.status = "submitting"
+        original.completed_at = None
+        proposal.status = "publishing"
     publisher._record_failure(original_attempt_id, "original submission failed")
     if mutate_payload:
         await publisher.update_lineup(
@@ -4353,6 +4366,11 @@ async def test_manual_verification_still_settles_after_interrupted_submission_re
     proposal_id = await _scheduled_proposal(database, settings)
     authorized = _authorized_settings(settings)
     original_adapter = _BlockingScheduleAdapter()
+    original_adapter.schedule_receipt = BrowserScheduleReceipt(
+        submitted=True,
+        verified=False,
+        detail="Original submission may have succeeded; verification was inconclusive.",
+    )
     publisher = YouTubeBrowserPublisher(database, authorized, original_adapter)
     queued = publisher.queue_attempt(proposal_id)
     original_attempt_id = int(queued["id"])
@@ -4368,9 +4386,9 @@ async def test_manual_verification_still_settles_after_interrupted_submission_re
         screenshot_paths=["recovered-current.png"],
         detail="Manual verification evidence for the interrupted current attempt.",
     )
-    original_submission.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await original_submission
+    original_adapter.release_schedule.set()
+    original_result = await original_submission
+    assert original_result.status == "publish_unverified"
     verification_publisher = YouTubeBrowserPublisher(database, authorized, adapter)
     verification_task = asyncio.create_task(
         verification_publisher.verify_scheduled_post(proposal_id)
@@ -4380,8 +4398,12 @@ async def test_manual_verification_still_settles_after_interrupted_submission_re
     stale = datetime.now(UTC) - timedelta(minutes=30)
     with database.session() as session:
         attempt = session.get(PublishAttempt, original_attempt_id)
-        assert attempt is not None
+        proposal = session.get(Proposal, proposal_id)
+        assert attempt is not None and proposal is not None
+        attempt.status = "submitting"
+        attempt.completed_at = None
         attempt.submitted_at = stale
+        proposal.status = "publishing"
     with database.session() as session:
         assert publisher.recover_interrupted_attempts(session) == 1
 
@@ -4412,7 +4434,12 @@ async def test_manual_verification_after_original_attempt_failure_is_conflicting
 ) -> None:
     proposal_id = await _scheduled_proposal(database, settings)
     authorized = _authorized_settings(settings)
-    original_adapter = _ControlledFailureScheduleAdapter()
+    original_adapter = _BlockingScheduleAdapter()
+    original_adapter.schedule_receipt = BrowserScheduleReceipt(
+        submitted=True,
+        verified=False,
+        detail="Original submission may have succeeded; verification was inconclusive.",
+    )
     publisher = YouTubeBrowserPublisher(database, authorized, original_adapter)
     queued = publisher.queue_attempt(proposal_id)
     original_attempt_id = int(queued["id"])
@@ -4428,15 +4455,22 @@ async def test_manual_verification_after_original_attempt_failure_is_conflicting
         screenshot_paths=["failed-attempt-evidence.png"],
         detail="Manual verification evidence contradicts the local submission failure.",
     )
-    original_submission.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await original_submission
+    original_adapter.release_schedule.set()
+    original_result = await original_submission
+    assert original_result.status == "publish_unverified"
     verification_publisher = YouTubeBrowserPublisher(database, authorized, adapter)
     verification_task = asyncio.create_task(
         verification_publisher.verify_scheduled_post(proposal_id)
     )
     await asyncio.wait_for(adapter.verify_started.wait(), timeout=5)
 
+    with database.session() as session:
+        original = session.get(PublishAttempt, original_attempt_id)
+        proposal = session.get(Proposal, proposal_id)
+        assert original is not None and proposal is not None
+        original.status = "submitting"
+        original.completed_at = None
+        proposal.status = "publishing"
     publisher._record_failure(original_attempt_id, "original submission failed")
     adapter.release_verification.set()
     verification = await verification_task
