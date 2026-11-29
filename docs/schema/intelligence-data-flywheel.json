@@ -6996,6 +6996,13 @@
           },
           {
             "default": null,
+            "name": "expected_account_id",
+            "nullable": true,
+            "primary_key": 0,
+            "type": "INTEGER"
+          },
+          {
+            "default": null,
             "name": "expires_at",
             "nullable": false,
             "primary_key": 0,
@@ -11398,8 +11405,7 @@
     }
   },
   "contract_version": "runway-schema-contract-v1",
-"fingerprint": "281eec60d13418616ab6dcca1b75bd6223ae737776002ab357aab57504c01de0",
-  "migration": "0015_lineup_slot_claims",
+  "fingerprint": "99dc63257a95e41f7611c9d7ff963b4d1a487017e4de12c1dc0c32209adadcc6",
+  "migration": "0016_oauth_reconnect_binding",
   "table_count": 67
-
 }
