@@ -1174,6 +1174,10 @@ class PlaywrightYouTubeAdapter:
         raise RuntimeError(f"could not locate a unique visible {label} input")
 
 
+class BrowserLeaseAcquisitionCancelled(RuntimeError):
+    """A waiting caller cancelled before it received the browser lease."""
+
+
 class BrowserPublishingLease:
     """A heartbeat-owned database lease for the singleton publisher browser."""
 
@@ -1261,10 +1265,12 @@ class YouTubeBrowserPublisher:
         self.settings = settings
         self.adapter = adapter or PlaywrightYouTubeAdapter(settings)
         self._confirm_lock = threading.Lock()
+        self._browser_lease_cleanup_tasks: set[asyncio.Task[None]] = set()
 
     def _acquire_browser_publishing_lease(
         self,
         attempt_id: int | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> BrowserPublishingLease:
         """Wait for and take the database-owned singleton browser lease.
 
@@ -1282,6 +1288,8 @@ class YouTubeBrowserPublisher:
                 if session.get(PublishAttempt, attempt_id) is None:
                     raise LookupError(f"publish attempt {attempt_id} not found")
         while True:
+            if cancel_event is not None and cancel_event.is_set():
+                raise BrowserLeaseAcquisitionCancelled("browser lease wait was cancelled")
             try:
                 with self.database.session() as session:
                     now_epoch = time.time()
@@ -1322,11 +1330,32 @@ class YouTubeBrowserPublisher:
                     not in str(exc).lower()
                 ):
                     raise
-                time.sleep(PUBLISHER_BROWSER_LEASE_RETRY_SECONDS)
+                if cancel_event is None:
+                    time.sleep(PUBLISHER_BROWSER_LEASE_RETRY_SECONDS)
+                elif cancel_event.wait(PUBLISHER_BROWSER_LEASE_RETRY_SECONDS):
+                    raise BrowserLeaseAcquisitionCancelled(
+                        "browser lease wait was cancelled"
+                    ) from exc
             except OperationalError as exc:
                 if "locked" not in str(exc).lower():
                     raise
-                time.sleep(PUBLISHER_BROWSER_LEASE_RETRY_SECONDS)
+                if cancel_event is None:
+                    time.sleep(PUBLISHER_BROWSER_LEASE_RETRY_SECONDS)
+                elif cancel_event.wait(PUBLISHER_BROWSER_LEASE_RETRY_SECONDS):
+                    raise BrowserLeaseAcquisitionCancelled(
+                        "browser lease wait was cancelled"
+                    ) from exc
+        if cancel_event is not None and cancel_event.is_set():
+            # The row is not heartbeated yet, so even a cleanup failure is bounded
+            # by its original expiry. Delete only this exact owner token.
+            with self.database.session() as session:
+                session.execute(
+                    delete(PublisherBrowserLease).where(
+                        PublisherBrowserLease.publisher == self.publisher_name,
+                        PublisherBrowserLease.owner_token == owner_token,
+                    )
+                )
+            raise BrowserLeaseAcquisitionCancelled("browser lease wait was cancelled")
         lease = BrowserPublishingLease(
             self.database,
             publisher=self.publisher_name,
@@ -1336,16 +1365,43 @@ class YouTubeBrowserPublisher:
         lease.start()
         return lease
 
+    async def _acquire_browser_lease_async(
+        self,
+        attempt_id: int | None = None,
+    ) -> BrowserPublishingLease:
+        """Acquire the synchronous database lease without orphaning it on cancellation."""
+        cancel_event = threading.Event()
+        acquire_task = asyncio.create_task(
+            asyncio.to_thread(
+                self._acquire_browser_publishing_lease,
+                attempt_id,
+                cancel_event,
+            )
+        )
+        try:
+            return await asyncio.shield(acquire_task)
+        except asyncio.CancelledError:
+            cancel_event.set()
+
+            async def release_when_acquired() -> None:
+                try:
+                    lease = await acquire_task
+                except Exception:
+                    return
+                lease.release()
+
+            cleanup = asyncio.create_task(release_when_acquired())
+            self._browser_lease_cleanup_tasks.add(cleanup)
+            cleanup.add_done_callback(self._browser_lease_cleanup_tasks.discard)
+            raise
+
     async def _with_browser_lease(
         self,
         operation: Callable[[], Awaitable[T]],
         *,
         attempt_id: int | None = None,
     ) -> T:
-        lease = await asyncio.to_thread(
-            self._acquire_browser_publishing_lease,
-            attempt_id=attempt_id,
-        )
+        lease = await self._acquire_browser_lease_async(attempt_id)
         try:
             return await operation()
         finally:
@@ -1722,10 +1778,7 @@ class YouTubeBrowserPublisher:
             raise ValueError("another YouTube scheduling confirmation is already running")
         lease: BrowserPublishingLease | None = None
         try:
-            lease = await asyncio.to_thread(
-                self._acquire_browser_publishing_lease,
-                attempt_id,
-            )
+            lease = await self._acquire_browser_lease_async(attempt_id)
             post = self._consume_confirmation(
                 attempt_id,
                 confirmation_token=confirmation_token,
@@ -2216,10 +2269,7 @@ class YouTubeBrowserPublisher:
         await asyncio.to_thread(self._confirm_lock.acquire)
         lease: BrowserPublishingLease | None = None
         try:
-            lease = await asyncio.to_thread(
-                self._acquire_browser_publishing_lease,
-                attempt_id,
-            )
+            lease = await self._acquire_browser_lease_async(attempt_id)
             with self.database.session() as session:
                 attempt = session.get(PublishAttempt, attempt_id)
                 if attempt is None:
