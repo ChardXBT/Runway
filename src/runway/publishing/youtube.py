@@ -149,6 +149,13 @@ T = TypeVar("T")
 # in another process (the CLI and the app share the database); older rows are
 # provably leftovers a crash can never finish.
 INTERRUPTED_SUBMISSION_GRACE = timedelta(minutes=15)
+VERIFIABLE_ATTEMPT_STATUSES = frozenset(
+    {
+        PublishAttemptStatus.SUBMITTING,
+        PublishAttemptStatus.SUBMITTED_UNVERIFIED,
+        PublishAttemptStatus.VERIFIED,
+    }
+)
 
 
 class YouTubeBrowserAdapter(Protocol):
@@ -2312,6 +2319,8 @@ class YouTubeBrowserPublisher:
                 stale_reason = "payload_hash_changed"
             elif attempt_status_of(current_attempt) is PublishAttemptStatus.UNKNOWN:
                 stale_reason = "attempt_state_unknown"
+            elif attempt_status_of(current_attempt) not in VERIFIABLE_ATTEMPT_STATUSES:
+                stale_reason = "attempt_state_not_verifiable"
 
             if stale_reason is not None:
                 current_attempt_id = current_attempt.id if current_attempt is not None else None
@@ -2550,11 +2559,7 @@ class YouTubeBrowserPublisher:
             ProposalStatus.PUBLISH_UNVERIFIED.value,
             ProposalStatus.EXTERNALLY_SCHEDULED.value,
         }
-        verifiable_attempt_states = {
-            PublishAttemptStatus.SUBMITTING,
-            PublishAttemptStatus.SUBMITTED_UNVERIFIED,
-            PublishAttemptStatus.VERIFIED,
-        }
+        verifiable_attempt_states = VERIFIABLE_ATTEMPT_STATUSES
         with self.database.session() as session:
             proposal = session.get(Proposal, proposal_id)
             if proposal is None:
