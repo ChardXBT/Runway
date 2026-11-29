@@ -11,8 +11,10 @@ from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 
+from runway.api.pagination import SQLiteNonNegativeInt64Query
 from runway.config import Settings
 from runway.db.base import Database
+from runway.db.identifiers import DatabaseId
 from runway.db.models import (
     AccountMetricDay,
     AccountMetricSnapshot,
@@ -41,7 +43,7 @@ from runway.platforms.oauth import OAuthStateError, OAuthStateService
 from runway.platforms.overview import OverviewService, account_freshness, metric_window_start
 from runway.platforms.registry import ProviderRegistry, parse_platform
 from runway.platforms.sync import SyncAccountDisconnected, SyncRunInProgress, SyncService
-from runway.platforms.tokens import pkce_challenge
+from runway.platforms.tokens import TokenStoreError, pkce_challenge
 
 logger = logging.getLogger(__name__)
 
@@ -67,6 +69,35 @@ INSTAGRAM_KNOWN_SCOPES = (
     "instagram_business_content_publish",
 )
 
+_PROVIDER_REVOCATION_OUTCOMES = frozenset({"revoked", "unsupported", "failed", "local_only"})
+
+
+def _metadata_dict(raw: str | None) -> dict[str, object]:
+    try:
+        value = json.loads(raw or "{}")
+    except (TypeError, json.JSONDecodeError):
+        return {}
+    if not isinstance(value, dict):
+        return {}
+    return {str(key): item for key, item in value.items()}
+
+
+def _recorded_disconnect_outcome(metadata: dict[str, object]) -> tuple[str, bool] | None:
+    audit = metadata.get("last_disconnect")
+    if not isinstance(audit, dict):
+        return None
+    outcome = audit.get("provider_revocation")
+    token_deleted = audit.get("local_token_deleted")
+    if (
+        not isinstance(outcome, str)
+        or outcome not in _PROVIDER_REVOCATION_OUTCOMES
+        or not isinstance(token_deleted, bool)
+        or not isinstance(audit.get("disconnected_at"), str)
+        or audit.get("local_disconnect") != "completed"
+    ):
+        return None
+    return outcome, token_deleted
+
 
 class ImportTokenRequest(BaseModel):
     access_token: str = Field(min_length=8, max_length=2000)
@@ -87,11 +118,11 @@ class ConfirmedRequest(BaseModel):
 
 class GroupCreateRequest(BaseModel):
     title: str = Field(min_length=1, max_length=300)
-    content_ids: list[int] = Field(default_factory=list, max_length=500)
+    content_ids: list[DatabaseId] = Field(default_factory=list, max_length=500)
 
 
 class GroupAssignRequest(BaseModel):
-    group_id: int | None = Field(default=None, ge=1)
+    group_id: DatabaseId | None = None
 
 
 class InboxStatusRequest(BaseModel):
@@ -109,7 +140,7 @@ class ReplyRequest(BaseModel):
 
 class DraftTargetRequest(BaseModel):
     platform: Literal["youtube", "instagram", "tiktok"]
-    account_id: int | None = Field(default=None, ge=1)
+    account_id: DatabaseId | None = None
     caption_override: str | None = Field(default=None, max_length=8000)
 
 
@@ -166,10 +197,7 @@ def _account_view(
     account: ConnectedAccount,
 ) -> dict[str, object]:
     granted_scopes = json.loads(account.granted_scopes_json or "[]")
-    try:
-        metadata = json.loads(account.metadata_json or "{}")
-    except json.JSONDecodeError:
-        metadata = {}
+    metadata = _metadata_dict(account.metadata_json)
     scopes_source = metadata.get("scopes_source")
     entries = capability_matrix(
         Platform(account.platform),
@@ -298,40 +326,65 @@ def build_platform_router(database: Database, settings: Settings) -> APIRouter:
         identity = provider.fetch_identity(token)
         token = _enrich_token(platform, token, identity.raw, identity.external_account_id)
         now = utcnow()
-        with database.session() as session:
-            account = session.scalar(
-                select(ConnectedAccount).where(
-                    ConnectedAccount.platform == platform.value,
-                    ConnectedAccount.external_account_id == identity.external_account_id,
-                )
-            )
-            if account is None:
-                account = ConnectedAccount(
-                    platform=platform.value,
-                    external_account_id=identity.external_account_id,
-                    token_ref=registry.token_store.new_token_ref(),
-                )
-                session.add(account)
-            if account.token_ref is None:
-                # Disconnect clears token_ref; a reconnect needs a fresh one.
-                account.token_ref = registry.token_store.new_token_ref()
-            account.handle = identity.handle
-            account.display_name = identity.display_name
-            account.avatar_url = identity.avatar_url
-            account.profile_url = identity.profile_url
-            account.account_type = identity.account_type
-            account.status = "connected"
-            account.granted_scopes_json = json.dumps(scopes)
-            account.connected_at = now
-            account.last_verified_at = now
-            account.last_error = None
-            account.metadata_json = json.dumps(
-                {"raw": identity.raw, "scopes_source": scopes_source}
-            )
-            session.flush()
-            token_ref = str(account.token_ref)
-            account_id = account.id
-        registry.token_store.store(token_ref, token)
+        token_ref = registry.token_store.new_token_ref()
+        old_token_ref: str | None = None
+        # Store the replacement token before committing the row that references
+        # it. A crash can therefore leave only an encrypted orphan (which
+        # reconciliation prunes), never a connected row without usable token
+        # bytes. The token-store lock also serializes this swap with disconnect.
+        with registry.token_store.locked():
+            registry.token_store.store(token_ref, token)
+            try:
+                with database.session() as session:
+                    account = session.scalar(
+                        select(ConnectedAccount).where(
+                            ConnectedAccount.platform == platform.value,
+                            ConnectedAccount.external_account_id == identity.external_account_id,
+                        )
+                    )
+                    if account is None:
+                        account = ConnectedAccount(
+                            platform=platform.value,
+                            external_account_id=identity.external_account_id,
+                            token_ref=token_ref,
+                        )
+                        session.add(account)
+                    else:
+                        old_token_ref = account.token_ref
+                        account.token_ref = token_ref
+                    account.handle = identity.handle
+                    account.display_name = identity.display_name
+                    account.avatar_url = identity.avatar_url
+                    account.profile_url = identity.profile_url
+                    account.account_type = identity.account_type
+                    account.status = "connected"
+                    account.granted_scopes_json = json.dumps(scopes)
+                    account.connected_at = now
+                    account.last_verified_at = now
+                    account.last_error = None
+                    account.metadata_json = json.dumps(
+                        {"raw": identity.raw, "scopes_source": scopes_source}
+                    )
+                    session.flush()
+                    account_id = account.id
+            except BaseException:
+                try:
+                    registry.token_store.delete(token_ref)
+                except Exception:  # noqa: BLE001
+                    logger.warning(
+                        "token cleanup after connection persistence failure failed",
+                        exc_info=True,
+                    )
+                raise
+            if old_token_ref and old_token_ref != token_ref:
+                try:
+                    registry.token_store.delete(old_token_ref)
+                except Exception:  # noqa: BLE001
+                    logger.warning(
+                        "old platform token cleanup failed for account %s",
+                        account_id,
+                        exc_info=True,
+                    )
         with database.session() as session:
             persisted = session.get(ConnectedAccount, account_id)
             assert persisted is not None
@@ -344,6 +397,7 @@ def build_platform_router(database: Database, settings: Settings) -> APIRouter:
     def platforms() -> dict[str, object]:
         if settings.platform_provider == "mock":
             registry.ensure_mock_accounts()
+        registry.reconcile_connected_accounts()
         with database.session() as session:
             accounts = session.scalars(select(ConnectedAccount)).all()
             views = [_account_view(database, settings, account) for account in accounts]
@@ -368,6 +422,7 @@ def build_platform_router(database: Database, settings: Settings) -> APIRouter:
     def accounts() -> list[dict[str, object]]:
         if settings.platform_provider == "mock":
             registry.ensure_mock_accounts()
+        registry.reconcile_connected_accounts()
         with database.session() as session:
             records = session.scalars(select(ConnectedAccount)).all()
             return [_account_view(database, settings, account) for account in records]
@@ -441,7 +496,11 @@ def build_platform_router(database: Database, settings: Settings) -> APIRouter:
                 redirect_uri=record.redirect_uri,
                 code_verifier=record.code_verifier,
             )
-            _persist_connection(parsed, token, token.scopes)
+            try:
+                _persist_connection(parsed, token, token.scopes)
+            except TokenStoreError:
+                logger.warning("oauth token persistence failed for %s", platform, exc_info=True)
+                return fail("token_storage_failed")
         except ProviderError as exc:
             logger.warning("oauth callback failed for %s: %s", platform, exc.detail)
             return fail("exchange_failed")
@@ -470,14 +529,20 @@ def build_platform_router(database: Database, settings: Settings) -> APIRouter:
             with contextlib.suppress(ProviderError):
                 token = provider.exchange_long_lived(token)
         scopes = list(dict.fromkeys(str(scope) for scope in payload.granted_scopes))
-        account = _persist_connection(
-            Platform.instagram, token, scopes, scopes_source="user_declared"
-        )
+        try:
+            account = _persist_connection(
+                Platform.instagram, token, scopes, scopes_source="user_declared"
+            )
+        except TokenStoreError as exc:
+            raise HTTPException(
+                status_code=500,
+                detail="token storage failed; the account was not connected",
+            ) from exc
         return {"account_id": account.id, "platform": "instagram"}
 
     # ----------------------------------------------------------- account ops
 
-    def _account_or_404(account_id: int) -> ConnectedAccount:
+    def _account_or_404(account_id: DatabaseId) -> ConnectedAccount:
         with database.session() as session:
             account = session.get(ConnectedAccount, account_id)
             if account is None:
@@ -486,35 +551,107 @@ def build_platform_router(database: Database, settings: Settings) -> APIRouter:
             return account
 
     @router.post("/platforms/accounts/{account_id}/disconnect")
-    def disconnect(account_id: int, payload: ConfirmedRequest) -> dict[str, object]:
-        account = _account_or_404(account_id)
-        if account.token_ref:
-            token = registry.token_store.load(account.token_ref)
-            if token is not None:
-                try:
-                    registry.provider(Platform(account.platform)).revoke(token)
-                except ProviderError as exc:
-                    logger.warning(
-                        "token revoke failed for account %s: %s",
-                        account_id,
-                        exc.detail,
-                    )
-            registry.token_store.delete(account.token_ref)
-        with database.session() as session:
-            record = session.get(ConnectedAccount, account_id)
-            if record is not None:
+    def disconnect(account_id: DatabaseId, payload: ConfirmedRequest) -> dict[str, object]:
+        _account_or_404(account_id)
+        token_ref: str | None = None
+        # The database status transition and token deletion are serialized
+        # with connect/reconnect token replacement by the same cross-process
+        # lock. The row is committed first; reconciliation can prune a token
+        # orphaned by a crash after that commit, but no crash can leave a row
+        # that falsely reports a connected account while its token is gone.
+        with registry.token_store.locked():
+            with database.session() as session:
+                record = session.get(ConnectedAccount, account_id)
+                if record is None:
+                    raise HTTPException(status_code=404, detail="account not found")
+                metadata = _metadata_dict(record.metadata_json)
+                if record.status == "disconnected" and record.token_ref is None:
+                    recorded = _recorded_disconnect_outcome(metadata)
+                    if recorded is not None:
+                        recorded_revocation, recorded_token_deleted = recorded
+                        return {
+                            "account_id": account_id,
+                            "status": "disconnected",
+                            "local_disconnect": "completed",
+                            "local_token_deleted": recorded_token_deleted,
+                            "provider_revocation": recorded_revocation,
+                        }
+                token_ref = str(record.token_ref) if record.token_ref else None
+                token = None
+                if token_ref:
+                    try:
+                        token = registry.token_store.load(token_ref)
+                    except TokenStoreError:
+                        logger.warning(
+                            "stored token unreadable during disconnect for account %s",
+                            account_id,
+                            exc_info=True,
+                        )
+                provider_revocation = "local_only"
+                if token is not None:
+                    provider = registry.provider(Platform(record.platform))
+                    if not provider.supports_revocation():
+                        provider_revocation = "unsupported"
+                    else:
+                        try:
+                            provider_revocation = "revoked" if provider.revoke(token) else "failed"
+                        except ProviderError as exc:
+                            # Provider details can echo token material. Audit only
+                            # the secret-free failure shape here.
+                            logger.warning(
+                                "token revoke failed for account %s "
+                                "(status=%s retryable=%s delivery_unknown=%s)",
+                                account_id,
+                                exc.status,
+                                exc.retryable,
+                                exc.delivery_unknown,
+                            )
+                            provider_revocation = "failed"
                 record.status = "disconnected"
                 record.token_ref = None
                 record.last_error = None
-        return {"account_id": account_id, "status": "disconnected"}
+                metadata["last_disconnect"] = {
+                    "disconnected_at": iso_utc(utcnow()),
+                    "local_disconnect": "completed",
+                    "local_token_deleted": False,
+                    "provider_revocation": provider_revocation,
+                }
+                record.metadata_json = json.dumps(metadata, sort_keys=True)
+            token_deleted = False
+            if token_ref:
+                try:
+                    registry.token_store.delete(token_ref)
+                    token_deleted = True
+                except Exception:  # noqa: BLE001
+                    logger.warning(
+                        "token delete failed during disconnect for account %s",
+                        account_id,
+                        exc_info=True,
+                    )
+            if token_deleted:
+                with database.session() as session:
+                    record = session.get(ConnectedAccount, account_id)
+                    if record is not None:
+                        metadata = _metadata_dict(record.metadata_json)
+                        audit = metadata.get("last_disconnect")
+                        if isinstance(audit, dict):
+                            audit["local_token_deleted"] = True
+                            record.metadata_json = json.dumps(metadata, sort_keys=True)
+        return {
+            "account_id": account_id,
+            "status": "disconnected",
+            "local_disconnect": "completed",
+            "local_token_deleted": token_deleted,
+            "provider_revocation": provider_revocation,
+        }
 
     @router.post("/platforms/accounts/{account_id}/reconnect")
-    def reconnect(account_id: int) -> dict[str, object]:
+    def reconnect(account_id: DatabaseId) -> dict[str, object]:
         account = _account_or_404(account_id)
         return _issue_connect(Platform(account.platform))
 
     @router.post("/platforms/accounts/{account_id}/sync")
-    def sync_account(account_id: int) -> Response:
+    def sync_account(account_id: DatabaseId) -> Response:
         _account_or_404(account_id)
         try:
             run = sync_service.start_background(account_id, trigger="manual")
@@ -527,7 +664,7 @@ def build_platform_router(database: Database, settings: Settings) -> APIRouter:
         )
 
     @router.get("/platforms/sync-runs/{run_id}")
-    def sync_run(run_id: int) -> dict[str, object]:
+    def sync_run(run_id: DatabaseId) -> dict[str, object]:
         with database.session() as session:
             run = session.get(SyncRun, run_id)
             if run is None:
@@ -536,7 +673,7 @@ def build_platform_router(database: Database, settings: Settings) -> APIRouter:
 
     @router.get("/platforms/accounts/{account_id}/sync-runs")
     def account_sync_runs(
-        account_id: int, limit: int = Query(default=20, ge=1, le=100)
+        account_id: DatabaseId, limit: int = Query(default=20, ge=1, le=100)
     ) -> list[dict[str, object]]:
         _account_or_404(account_id)
         with database.session() as session:
@@ -554,6 +691,7 @@ def build_platform_router(database: Database, settings: Settings) -> APIRouter:
     def overview() -> dict[str, object]:
         if settings.platform_provider == "mock":
             registry.ensure_mock_accounts()
+        registry.reconcile_connected_accounts()
         with database.session() as session:
             records = session.scalars(select(ConnectedAccount)).all()
             views = [_account_view(database, settings, account) for account in records]
@@ -562,13 +700,13 @@ def build_platform_router(database: Database, settings: Settings) -> APIRouter:
     @router.get("/content")
     def content_list(
         platform: str | None = None,
-        account_id: int | None = Query(default=None, ge=1),
+        account_id: DatabaseId | None = Query(default=None),
         type: str | None = None,  # noqa: A002
         q: str | None = Query(default=None, max_length=200),
         sort: Literal["published_at", "view_count", "like_count", "comment_count"] = "published_at",
         order: Literal["asc", "desc"] = "desc",
         limit: int = Query(default=50, ge=1, le=200),
-        offset: int = Query(default=0, ge=0),
+        offset: SQLiteNonNegativeInt64Query = 0,
     ) -> dict[str, object]:
         return content_service.list_items(
             platform=platform,
@@ -582,7 +720,7 @@ def build_platform_router(database: Database, settings: Settings) -> APIRouter:
         )
 
     @router.get("/content/{content_id}")
-    def content_detail(content_id: int) -> dict[str, object]:
+    def content_detail(content_id: DatabaseId) -> dict[str, object]:
         view = content_service.get_item(content_id)
         if view is None:
             raise HTTPException(status_code=404, detail="content not found")
@@ -593,7 +731,9 @@ def build_platform_router(database: Database, settings: Settings) -> APIRouter:
         return content_service.create_group(payload.title, payload.content_ids)
 
     @router.post("/content/{content_id}/group")
-    def content_group_assign(content_id: int, payload: GroupAssignRequest) -> dict[str, object]:
+    def content_group_assign(
+        content_id: DatabaseId, payload: GroupAssignRequest
+    ) -> dict[str, object]:
         try:
             return content_service.set_group(content_id, payload.group_id)
         except LookupError as exc:
@@ -601,7 +741,7 @@ def build_platform_router(database: Database, settings: Settings) -> APIRouter:
 
     @router.get("/analytics/accounts/{account_id}")
     def account_analytics(
-        account_id: int,
+        account_id: DatabaseId,
         range: Literal["7", "28", "90"] = "28",  # noqa: A002
     ) -> dict[str, object]:
         days = int(range)
@@ -794,13 +934,13 @@ def build_platform_router(database: Database, settings: Settings) -> APIRouter:
     @router.get("/inbox")
     def inbox_list(
         platform: str | None = None,
-        account_id: int | None = Query(default=None, ge=1),
+        account_id: DatabaseId | None = Query(default=None),
         status: str | None = None,
         unanswered: bool = False,
-        content_id: int | None = Query(default=None, ge=1),
+        content_id: DatabaseId | None = Query(default=None),
         q: str | None = Query(default=None, max_length=200),
         limit: int = Query(default=50, ge=1, le=200),
-        offset: int = Query(default=0, ge=0),
+        offset: SQLiteNonNegativeInt64Query = 0,
     ) -> dict[str, object]:
         return inbox_service.list_comments(
             platform=platform,
@@ -814,32 +954,32 @@ def build_platform_router(database: Database, settings: Settings) -> APIRouter:
         )
 
     @router.get("/inbox/{comment_id}")
-    def inbox_detail(comment_id: int) -> dict[str, object]:
+    def inbox_detail(comment_id: DatabaseId) -> dict[str, object]:
         view = inbox_service.get_comment(comment_id)
         if view is None:
             raise HTTPException(status_code=404, detail="comment not found")
         return view
 
     @router.patch("/inbox/{comment_id}")
-    def inbox_set_status(comment_id: int, payload: InboxStatusRequest) -> dict[str, object]:
+    def inbox_set_status(comment_id: DatabaseId, payload: InboxStatusRequest) -> dict[str, object]:
         try:
             return inbox_service.set_status(comment_id, payload.status)
         except LookupError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @router.put("/inbox/{comment_id}/draft")
-    def inbox_set_draft(comment_id: int, payload: DraftTextRequest) -> dict[str, object]:
+    def inbox_set_draft(comment_id: DatabaseId, payload: DraftTextRequest) -> dict[str, object]:
         try:
             return inbox_service.set_draft(comment_id, payload.text)
         except LookupError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @router.delete("/inbox/{comment_id}/draft")
-    def inbox_delete_draft(comment_id: int) -> dict[str, object]:
+    def inbox_delete_draft(comment_id: DatabaseId) -> dict[str, object]:
         return inbox_service.delete_draft(comment_id)
 
     @router.post("/inbox/{comment_id}/reply")
-    def inbox_reply(comment_id: int, payload: ReplyRequest) -> dict[str, object]:
+    def inbox_reply(comment_id: DatabaseId, payload: ReplyRequest) -> dict[str, object]:
         try:
             return inbox_service.reply(comment_id, payload.text)
         except LookupError as exc:
@@ -867,7 +1007,7 @@ def build_platform_router(database: Database, settings: Settings) -> APIRouter:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @router.patch("/drafts/{draft_id}")
-    def drafts_update(draft_id: int, payload: DraftUpdateRequest) -> dict[str, object]:
+    def drafts_update(draft_id: DatabaseId, payload: DraftUpdateRequest) -> dict[str, object]:
         try:
             return draft_service.update_draft(
                 draft_id,
@@ -882,7 +1022,7 @@ def build_platform_router(database: Database, settings: Settings) -> APIRouter:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @router.delete("/drafts/{draft_id}")
-    def drafts_archive(draft_id: int) -> dict[str, object]:
+    def drafts_archive(draft_id: DatabaseId) -> dict[str, object]:
         try:
             return draft_service.archive_draft(draft_id)
         except LookupError as exc:
@@ -890,7 +1030,7 @@ def build_platform_router(database: Database, settings: Settings) -> APIRouter:
 
     @router.post("/drafts/{draft_id}/targets/{target_id}/mark-published")
     def drafts_mark_published(
-        draft_id: int, target_id: int, payload: MarkPublishedRequest
+        draft_id: DatabaseId, target_id: DatabaseId, payload: MarkPublishedRequest
     ) -> dict[str, object]:
         try:
             return draft_service.mark_published(draft_id, target_id, payload.published_url)

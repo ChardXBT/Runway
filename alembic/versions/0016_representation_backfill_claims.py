@@ -1,7 +1,7 @@
 """Add leased claim timestamps to representation backfill items.
 
-Revision ID: 0013_representation_backfill_claims
-Revises: 0012_creator_platforms
+Revision ID: 0016_representation_backfill_claims
+Revises: 0015_lineup_slot_claims
 """
 
 from __future__ import annotations
@@ -10,8 +10,8 @@ import sqlalchemy as sa
 
 from alembic import op
 
-revision = "0013_representation_backfill_claims"
-down_revision = "0012_creator_platforms"
+revision = "0016_representation_backfill_claims"
+down_revision = "0015_lineup_slot_claims"
 branch_labels = None
 depends_on = None
 

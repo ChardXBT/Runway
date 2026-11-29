@@ -31,6 +31,8 @@ const ERROR_COPY: Record<string, string> = {
   expired_state: "The sign-in took too long and expired. Start the connection again.",
   denied: "Access was declined on the provider side. Nothing was connected.",
   exchange_failed: "Runway could not finish the token exchange. Check the client credentials and try again.",
+  token_storage_failed:
+    "Runway could not store the authorization token. Nothing was connected; try again.",
   missing_code: "The provider did not return an authorization code. Try connecting again.",
   unknown_platform: "The callback referenced an unknown platform.",
   provider_error: "The platform returned an error during sign-in. Try again.",
@@ -88,6 +90,29 @@ async function postJson<T>(
     body: JSON.stringify(body),
   });
   return readApiJson(response, { validate, failureMessage });
+}
+
+type DisconnectResponse = {
+  account_id: number;
+  status: "disconnected";
+  local_disconnect: "completed";
+  local_token_deleted: boolean;
+  provider_revocation: "revoked" | "unsupported" | "failed" | "local_only";
+};
+
+function isDisconnectResponse(value: unknown): value is DisconnectResponse {
+  if (typeof value !== "object" || value === null) return false;
+  const payload = value as Record<string, unknown>;
+  return (
+    typeof payload.account_id === "number" &&
+    payload.status === "disconnected" &&
+    payload.local_disconnect === "completed" &&
+    typeof payload.local_token_deleted === "boolean" &&
+    (payload.provider_revocation === "revoked" ||
+      payload.provider_revocation === "unsupported" ||
+      payload.provider_revocation === "failed" ||
+      payload.provider_revocation === "local_only")
+  );
 }
 
 function isAuthorizationUrl(value: unknown): value is { authorization_url: string } {
@@ -363,17 +388,31 @@ function AccountCard({
     setBusy("disconnect");
     setMessage(null);
     try {
-      await postJson(
+      const payload = await postJson(
         `/api/platforms/accounts/${account.id}/disconnect`,
         { confirmed: true },
-        (value): value is { account_id: number } =>
-          typeof value === "object" &&
-          value !== null &&
-          typeof (value as { account_id?: unknown }).account_id === "number",
+        isDisconnectResponse,
         "Could not disconnect the account.",
       );
-      setMessageTone("status-tone-success");
-      setMessage("Account disconnected. Historical content was kept.");
+      const localDetail = payload.local_token_deleted
+        ? "Local token was deleted."
+        : "Local token deletion was not confirmed.";
+      const revocationDetail =
+        payload.provider_revocation === "revoked"
+          ? "Provider access was revoked."
+          : payload.provider_revocation === "unsupported"
+            ? "Provider revocation is not supported."
+            : payload.provider_revocation === "failed"
+              ? "Provider revocation failed."
+              : "No provider token was available to revoke.";
+      setMessageTone(
+        payload.provider_revocation === "failed" || !payload.local_token_deleted
+          ? "status-tone-warning"
+          : "status-tone-success",
+      );
+      setMessage(
+        `Account disconnected. Historical content was kept. ${localDetail} ${revocationDetail}`,
+      );
       onChanged();
     } catch (err) {
       setMessageTone("status-tone-danger");
