@@ -21,6 +21,7 @@ from runway.platforms.base import (
     ReplyResult,
     TokenSet,
     provider_request,
+    redact_provider_error,
 )
 from runway.platforms.capabilities import (
     TIKTOK_SCOPES,
@@ -172,6 +173,12 @@ class TikTokProvider(PlatformProvider):
     # -------------------------------------------------------------- HTTP core
 
     def _json_or_raise(self, response: httpx.Response) -> dict[str, Any]:
+        try:
+            return self._parse_json_or_raise(response)
+        except ProviderError as exc:
+            raise redact_provider_error(exc, response) from exc
+
+    def _parse_json_or_raise(self, response: httpx.Response) -> dict[str, Any]:
         try:
             data = response.json()
         except ValueError:

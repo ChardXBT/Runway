@@ -21,6 +21,9 @@ from runway.platforms.base import (
     ReplyResult,
     TokenSet,
     provider_request,
+    redact_provider_error,
+    safe_error_summary,
+    token_sensitive_values,
 )
 from runway.platforms.capabilities import (
     INSTAGRAM_SCOPES,
@@ -214,6 +217,12 @@ class InstagramProvider(PlatformProvider):
 
     def _json_or_raise(self, response: httpx.Response) -> dict[str, Any]:
         try:
+            return self._parse_json_or_raise(response)
+        except ProviderError as exc:
+            raise redact_provider_error(exc, response) from exc
+
+    def _parse_json_or_raise(self, response: httpx.Response) -> dict[str, Any]:
+        try:
             data = response.json()
         except ValueError:
             data = {}
@@ -400,11 +409,17 @@ class InstagramProvider(PlatformProvider):
         try:
             data = self._graph_get(token, f"{external_id}/insights", {"metric": metric})
         except PermissionMissing as exc:
-            self.warnings.append(f"insights unavailable for media {external_id}: {exc.detail}")
+            self.warnings.append(
+                f"insights unavailable for media {external_id}: "
+                f"{safe_error_summary(exc, sensitive_values=token_sensitive_values(token))}"
+            )
             return {}
         except ProviderError as exc:
             if exc.status == 400:
-                self.warnings.append(f"insights unavailable for media {external_id}: {exc.detail}")
+                self.warnings.append(
+                    f"insights unavailable for media {external_id}: "
+                    f"{safe_error_summary(exc, sensitive_values=token_sensitive_values(token))}"
+                )
                 return {}
             raise
         values: dict[str, int | float | None] = {}
