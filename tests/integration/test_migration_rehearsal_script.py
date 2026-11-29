@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import json
+import os
+import shlex
 import sqlite3
 import subprocess
 import sys
 from pathlib import Path
+
+import pytest
 
 from alembic import command
 from runway.config import Settings
@@ -112,6 +116,57 @@ def test_migration_rehearsal_script_passes_on_generated_edge_data(tmp_path: Path
     assert report["upgraded"]["fk_violations"] == 4
     assert report["downgraded"]["fk_violations"] == 4
     assert report["downgraded"]["integrity"] == "ok"
+    assert report["comparisons"] == {
+        "schema": "table presence after downgrade only",
+        "counts": "row counts of original tables after upgrade and downgrade",
+        "contents": "not compared",
+        "integrity": "PRAGMA integrity_check result",
+        "foreign_keys": "PRAGMA foreign_key_check violation count",
+    }
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX venv interpreter symlink semantics")
+def test_explicit_candidate_python_preserves_a_posix_venv_symlink(tmp_path: Path) -> None:
+    repo = Path(__file__).resolve().parents[2]
+    source = tmp_path / "source.db"
+    connection = sqlite3.connect(source)
+    try:
+        connection.execute("CREATE TABLE alembic_version (version_num VARCHAR(32) NOT NULL)")
+        connection.execute("INSERT INTO alembic_version VALUES ('0012_creator_platforms')")
+        connection.commit()
+    finally:
+        connection.close()
+
+    invoked = tmp_path / "invoked.txt"
+    real_python = tmp_path / "python-real"
+    real_python.write_text(
+        f"#!/bin/sh\nprintf '%s\\n' \"$0\" > {shlex.quote(str(invoked))}\nexit 0\n",
+        encoding="utf-8",
+    )
+    real_python.chmod(0o755)
+    link_python = tmp_path / "venv" / "bin" / "python"
+    link_python.parent.mkdir(parents=True)
+    link_python.symlink_to(real_python)
+
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(repo / "scripts" / "rehearse_migrations.py"),
+            "--source",
+            str(source),
+            "--candidate",
+            str(repo),
+            "--candidate-python",
+            str(link_python),
+            "--scratch",
+            str(tmp_path / "scratch"),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert invoked.read_text(encoding="utf-8").strip() == str(link_python)
 
 
 def test_migration_rehearsal_script_refuses_a_nonempty_scratch_directory(tmp_path: Path) -> None:

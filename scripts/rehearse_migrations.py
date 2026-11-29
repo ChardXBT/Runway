@@ -6,7 +6,8 @@ repository: the copies are production data), then with the CANDIDATE checkout:
   A: runway db upgrade                         -> row counts of every original table unchanged
   B: runway db upgrade; runway db downgrade 0012_creator_platforms
                                                -> same tables and row counts as the original
-Nothing here touches the live checkout's code, .env or processes.
+Nothing here touches the live checkout's code, .env or processes. The report names the exact
+checks it performs; it does not compare semantic schema structure or row contents.
 
 Usage:
   python scripts/rehearse_migrations.py
@@ -27,6 +28,13 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 DOWNGRADE_TARGET = "0012_creator_platforms"
+COMPARISONS = {
+    "schema": "table presence after downgrade only",
+    "counts": "row counts of original tables after upgrade and downgrade",
+    "contents": "not compared",
+    "integrity": "PRAGMA integrity_check result",
+    "foreign_keys": "PRAGMA foreign_key_check violation count",
+}
 
 
 LIVE_DB = Path()
@@ -100,7 +108,7 @@ def main() -> None:
     LIVE_DB = args.source.resolve()
     candidate = args.candidate.resolve()
     python = (
-        args.candidate_python.resolve()
+        Path(os.path.abspath(args.candidate_python))
         if args.candidate_python is not None
         else candidate / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
     )
@@ -164,6 +172,7 @@ def main() -> None:
         "changed_downgrade": changed_b,
         "extra_after_downgrade": extra,
         "missing_after_downgrade": missing,
+        "comparisons": COMPARISONS,
     }
     (base / "report.json").write_text(json.dumps(report, indent=2, default=str), encoding="utf-8")
     ok = (
