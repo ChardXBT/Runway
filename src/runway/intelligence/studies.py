@@ -21,6 +21,7 @@ from runway.captions.feature_snapshots import (
 )
 from runway.config import Settings
 from runway.db.base import Database
+from runway.db.identifiers import SQLITE_INT64_MAX
 from runway.db.models import (
     ActiveLearningBatch,
     ActiveLearningSelection,
@@ -113,14 +114,14 @@ class BlindStudyCasePlan(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     case_key: str = Field(min_length=1, max_length=128)
-    media_asset_id: int = Field(gt=0)
-    candidate_image_id: int | None = Field(default=None, gt=0)
+    media_asset_id: int = Field(gt=0, le=SQLITE_INT64_MAX)
+    candidate_image_id: int | None = Field(default=None, gt=0, le=SQLITE_INT64_MAX)
     group_key: str = Field(min_length=1, max_length=128)
     split: StudySplit
     baseline_caption: str = Field(min_length=1, max_length=5000)
     challenger_caption: str = Field(min_length=1, max_length=5000)
-    baseline_candidate_id: int | None = Field(default=None, gt=0)
-    challenger_candidate_id: int | None = Field(default=None, gt=0)
+    baseline_candidate_id: int | None = Field(default=None, gt=0, le=SQLITE_INT64_MAX)
+    challenger_candidate_id: int | None = Field(default=None, gt=0, le=SQLITE_INT64_MAX)
     metadata: dict[str, object] = Field(default_factory=dict)
     selection_rationale: dict[str, object] = Field(default_factory=dict)
 
@@ -169,7 +170,7 @@ class ActiveLearningCase(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     entity_type: str = Field(min_length=1, max_length=80)
-    entity_id: int = Field(gt=0)
+    entity_id: int = Field(gt=0, le=SQLITE_INT64_MAX)
     group_key: str = Field(min_length=1, max_length=128)
     split: Literal["development", "tuning"]
     target: RequestedTarget
