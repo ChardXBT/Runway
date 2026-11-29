@@ -5,11 +5,13 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import os
 import secrets
 import shutil
 import subprocess
 import threading
+import time
 from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass
@@ -21,9 +23,10 @@ from zoneinfo import ZoneInfo
 
 from PIL import Image
 from pydantic import BaseModel, Field
-from sqlalchemy import desc, select, update
+from sqlalchemy import Float, delete, desc, func, or_, select, update
+from sqlalchemy import cast as sqla_cast
 from sqlalchemy.engine import CursorResult
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
 from runway.config import Settings
@@ -37,6 +40,7 @@ from runway.db.models import (
     Proposal,
     ProposalEvent,
     PublishAttempt,
+    PublisherBrowserLease,
 )
 from runway.db.repositories import audit, get_channel, publish_attempt_may_be_unsettled
 from runway.domain.enums import ProposalStatus, PublishAttemptStatus
@@ -155,6 +159,43 @@ T = TypeVar("T")
 # in another process (the CLI and the app share the database); older rows are
 # provably leftovers a crash can never finish.
 INTERRUPTED_SUBMISSION_GRACE = timedelta(minutes=15)
+PUBLISHER_BROWSER_LEASE_TTL_SECONDS = 120.0
+PUBLISHER_BROWSER_LEASE_HEARTBEAT_SECONDS = 5.0
+PUBLISHER_BROWSER_LEASE_RETRY_SECONDS = 0.1
+PUBLISHER_BROWSER_LEASE_CLOCK_TOLERANCE_SECONDS = 1.0
+
+
+def _browser_lease_expiry_upper_bound(heartbeat_at_epoch: float) -> float:
+    return (
+        heartbeat_at_epoch
+        + PUBLISHER_BROWSER_LEASE_TTL_SECONDS
+        + PUBLISHER_BROWSER_LEASE_CLOCK_TOLERANCE_SECONDS
+    )
+
+
+def _live_browser_lease_expiry(
+    value: object,
+    now_epoch: float,
+    heartbeat_at: object,
+) -> bool:
+    """Return whether a database expiry can represent a live lease.
+
+    SQLite type affinity does not enforce the REAL column type, so a corrupt row can
+    contain text. A live row also cannot expire more than one TTL after its own
+    heartbeat; checking that relationship, rather than only the wall clock, keeps the
+    corruption guard safe across system-clock adjustments.
+    """
+    if not isinstance(value, (int, float)) or not math.isfinite(value):
+        return False
+    if not isinstance(heartbeat_at, datetime):
+        return False
+    aware_heartbeat = (
+        heartbeat_at if heartbeat_at.tzinfo is not None else heartbeat_at.replace(tzinfo=UTC)
+    )
+    expiry = float(value)
+    return now_epoch < expiry <= _browser_lease_expiry_upper_bound(aware_heartbeat.timestamp())
+
+
 VERIFIABLE_ATTEMPT_STATUSES = frozenset(
     {
         PublishAttemptStatus.SUBMITTING,
@@ -1135,6 +1176,78 @@ class PlaywrightYouTubeAdapter:
         raise RuntimeError(f"could not locate a unique visible {label} input")
 
 
+class BrowserPublishingLease:
+    """A heartbeat-owned database lease for the singleton publisher browser."""
+
+    def __init__(
+        self,
+        database: Database,
+        *,
+        publisher: str,
+        owner_token: str,
+        ttl_seconds: float,
+    ) -> None:
+        self.database = database
+        self.publisher = publisher
+        self.owner_token = owner_token
+        self.ttl_seconds = ttl_seconds
+        self._stop = threading.Event()
+        self._thread = threading.Thread(
+            target=self._heartbeat_loop,
+            name=f"runway-publisher-lease-{publisher}",
+            daemon=True,
+        )
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def _heartbeat_loop(self) -> None:
+        while not self._stop.wait(PUBLISHER_BROWSER_LEASE_HEARTBEAT_SECONDS):
+            self._heartbeat_once()
+
+    def _heartbeat_once(self) -> None:
+        try:
+            with self.database.session() as session:
+                now_epoch = time.time()
+                result = cast(
+                    CursorResult[Any],
+                    session.execute(
+                        update(PublisherBrowserLease)
+                        .where(
+                            PublisherBrowserLease.publisher == self.publisher,
+                            PublisherBrowserLease.owner_token == self.owner_token,
+                        )
+                        .values(
+                            heartbeat_at=datetime.fromtimestamp(now_epoch, UTC),
+                            expires_at_epoch=now_epoch + self.ttl_seconds,
+                        )
+                    ),
+                )
+                if result.rowcount != 1:
+                    self._stop.set()
+        except Exception:
+            # A transient database failure must not release the exclusion early:
+            # the row remains fail-closed until its expiry if heartbeats do not resume.
+            logger.warning("publisher browser lease heartbeat failed", exc_info=True)
+
+    def release(self) -> None:
+        self._stop.set()
+        if self._thread.is_alive():
+            self._thread.join(timeout=PUBLISHER_BROWSER_LEASE_HEARTBEAT_SECONDS + 1)
+        try:
+            with self.database.session() as session:
+                session.execute(
+                    delete(PublisherBrowserLease).where(
+                        PublisherBrowserLease.publisher == self.publisher,
+                        PublisherBrowserLease.owner_token == self.owner_token,
+                    )
+                )
+        except Exception:
+            # Leaving the row to expire is safer than masking the publish outcome or
+            # deleting another owner's replacement lease.
+            logger.warning("publisher browser lease release failed", exc_info=True)
+
+
 class YouTubeBrowserPublisher:
     """Visible-browser publisher for explicit confirmed Lineup actions."""
 
@@ -1150,6 +1263,73 @@ class YouTubeBrowserPublisher:
         self.settings = settings
         self.adapter = adapter or PlaywrightYouTubeAdapter(settings)
         self._confirm_lock = threading.Lock()
+
+    def _acquire_browser_publishing_lease(self, attempt_id: int) -> BrowserPublishingLease:
+        """Wait for and take the database-owned singleton browser lease.
+
+        The publisher primary key makes the database arbiter independent of process
+        identity. Expired rows are removed only by the transaction that inserts their
+        replacement; competing replacements conflict on that primary key, so exactly
+        one owner can believe it holds the browser at a time.
+        """
+        owner_token = secrets.token_urlsafe(48)
+        with self.database.session() as session:
+            if session.get(PublishAttempt, attempt_id) is None:
+                raise LookupError(f"publish attempt {attempt_id} not found")
+        while True:
+            try:
+                with self.database.session() as session:
+                    now_epoch = time.time()
+                    heartbeat_epoch = sqla_cast(
+                        func.strftime("%s", PublisherBrowserLease.heartbeat_at),
+                        Float,
+                    )
+                    session.execute(
+                        delete(PublisherBrowserLease).where(
+                            PublisherBrowserLease.publisher == self.publisher_name,
+                            or_(
+                                PublisherBrowserLease.expires_at_epoch <= now_epoch,
+                                func.typeof(PublisherBrowserLease.expires_at_epoch).not_in(
+                                    ("integer", "real")
+                                ),
+                                heartbeat_epoch.is_(None),
+                                PublisherBrowserLease.expires_at_epoch
+                                > heartbeat_epoch + _browser_lease_expiry_upper_bound(0.0),
+                            ),
+                        )
+                    )
+                    now = datetime.fromtimestamp(now_epoch, UTC)
+                    session.add(
+                        PublisherBrowserLease(
+                            publisher=self.publisher_name,
+                            owner_token=owner_token,
+                            attempt_id=attempt_id,
+                            acquired_at=now,
+                            heartbeat_at=now,
+                            expires_at_epoch=(now_epoch + PUBLISHER_BROWSER_LEASE_TTL_SECONDS),
+                        )
+                    )
+                    session.flush()
+                break
+            except IntegrityError as exc:
+                if (
+                    "unique constraint failed: publisher_browser_leases.publisher"
+                    not in str(exc).lower()
+                ):
+                    raise
+                time.sleep(PUBLISHER_BROWSER_LEASE_RETRY_SECONDS)
+            except OperationalError as exc:
+                if "locked" not in str(exc).lower():
+                    raise
+                time.sleep(PUBLISHER_BROWSER_LEASE_RETRY_SECONDS)
+        lease = BrowserPublishingLease(
+            self.database,
+            publisher=self.publisher_name,
+            owner_token=owner_token,
+            ttl_seconds=PUBLISHER_BROWSER_LEASE_TTL_SECONDS,
+        )
+        lease.start()
+        return lease
 
     async def validate_session(self) -> PublisherSessionStatus:
         if not self.settings.authorized_browser_ready:
@@ -1502,7 +1682,12 @@ class YouTubeBrowserPublisher:
         self._require_enabled()
         if not self._confirm_lock.acquire(blocking=False):
             raise ValueError("another YouTube scheduling confirmation is already running")
+        lease: BrowserPublishingLease | None = None
         try:
+            lease = await asyncio.to_thread(
+                self._acquire_browser_publishing_lease,
+                attempt_id,
+            )
             post = self._consume_confirmation(
                 attempt_id,
                 confirmation_token=confirmation_token,
@@ -1519,6 +1704,8 @@ class YouTubeBrowserPublisher:
                 raise RuntimeError(detail)
             return self._record_receipt(attempt_id, receipt)
         finally:
+            if lease is not None:
+                lease.release()
             self._confirm_lock.release()
 
     def queue_attempt(
@@ -1797,6 +1984,31 @@ class YouTubeBrowserPublisher:
                 .limit(1)
             )
 
+    def blocked_session_pause_reason(self, session: Session) -> str | None:
+        blocked = next(
+            (
+                attempt
+                for attempt in session.scalars(
+                    select(PublishAttempt)
+                    .join(Proposal, Proposal.id == PublishAttempt.proposal_id)
+                    .where(
+                        PublishAttempt.publisher == self.publisher_name,
+                        PublishAttempt.status == PublishAttemptStatus.BLOCKED_SESSION.value,
+                        Proposal.status == ProposalStatus.INTERNALLY_SCHEDULED.value,
+                    )
+                    .order_by(PublishAttempt.id.desc())
+                ).all()
+                if attempt_status_of(attempt) is PublishAttemptStatus.BLOCKED_SESSION
+            ),
+            None,
+        )
+        if blocked is None:
+            return None
+        return (
+            blocked.error_summary
+            or "The publisher session needs attention before scheduling can continue."
+        )
+
     def requeue_blocked_session_attempts(self) -> int:
         """Retry only attempts that stopped before the YouTube composer was touched."""
         self._require_enabled()
@@ -1875,6 +2087,17 @@ class YouTubeBrowserPublisher:
         try:
             now = datetime.now(UTC)
             stale_before = now - INTERRUPTED_SUBMISSION_GRACE
+            active_lease = session.get(PublisherBrowserLease, self.publisher_name)
+            leased_attempt_id = (
+                active_lease.attempt_id
+                if active_lease is not None
+                and _live_browser_lease_expiry(
+                    active_lease.expires_at_epoch,
+                    time.time(),
+                    active_lease.heartbeat_at,
+                )
+                else None
+            )
             attempts = session.scalars(
                 select(PublishAttempt)
                 .where(
@@ -1887,6 +2110,11 @@ class YouTubeBrowserPublisher:
             recovered = 0
             for attempt in attempts:
                 if attempt_status_of(attempt) is not PublishAttemptStatus.SUBMITTING:
+                    continue
+                if leased_attempt_id == attempt.id:
+                    # A fresh cross-process lease heartbeat proves the browser worker is
+                    # still alive even when a slow submission is older than the crash
+                    # recovery grace. Treating it as interrupted would be a false positive.
                     continue
                 proposal = session.get(Proposal, attempt.proposal_id)
                 claimed = self._conditional_attempt_transition(
@@ -1939,8 +2167,21 @@ class YouTubeBrowserPublisher:
         """Schedule one explicitly queued Lineup item; callers serialize the queue."""
         validate_database_id(attempt_id, name="attempt_id")
         self._require_enabled()
+        with self.database.session() as session:
+            attempt = session.get(PublishAttempt, attempt_id)
+            if attempt is None:
+                raise LookupError(f"publish attempt {attempt_id} not found")
+            if attempt_status_of(attempt) is not PublishAttemptStatus.QUEUED:
+                raise StalePublishAttempt(
+                    f"publish attempt {attempt_id} was superseded before submission"
+                )
         await asyncio.to_thread(self._confirm_lock.acquire)
+        lease: BrowserPublishingLease | None = None
         try:
+            lease = await asyncio.to_thread(
+                self._acquire_browser_publishing_lease,
+                attempt_id,
+            )
             with self.database.session() as session:
                 attempt = session.get(PublishAttempt, attempt_id)
                 if attempt is None:
@@ -1949,6 +2190,9 @@ class YouTubeBrowserPublisher:
                     raise StalePublishAttempt(
                         f"publish attempt {attempt_id} was superseded before submission"
                     )
+                blocked_reason = self.blocked_session_pause_reason(session)
+                if blocked_reason is not None:
+                    raise ValueError(blocked_reason)
             try:
                 session_status = await self._validated_adapter_session(source="queue_preflight")
             except Exception as exc:
@@ -1982,6 +2226,8 @@ class YouTubeBrowserPublisher:
                 raise RuntimeError(detail)
             return self._record_receipt(attempt_id, receipt)
         finally:
+            if lease is not None:
+                lease.release()
             self._confirm_lock.release()
 
     async def update_lineup(
