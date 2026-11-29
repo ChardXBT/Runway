@@ -13,6 +13,7 @@ from runway.capture.service import CaptureService
 from runway.config import Settings
 from runway.db.base import Database
 from runway.db.models import (
+    ActiveLearningSelection,
     BlindStudy,
     BlindStudyResponse,
     Channel,
@@ -676,3 +677,83 @@ def test_active_learning_prioritizes_uncertainty_and_preserves_diversity(
     assert selections[0]["entity_id"] in {1, 2}
     clusters = [row["rationale"]["diversity_cluster"] for row in selections]
     assert len(set(clusters)) == 3
+
+
+def _active_case(index: int = 1, metadata: dict[str, object] | None = None) -> ActiveLearningCase:
+    return ActiveLearningCase(
+        entity_type="fixture",
+        entity_id=index,
+        group_key=f"group-{index}",
+        split="development",
+        target="caption",
+        uncertainty_score=0.8,
+        disagreement_score=0.2,
+        information_gain_score=0.5,
+        diversity_cluster=f"cluster-{index}",
+        reasons=["fixture"],
+        metadata=metadata or {},
+    )
+
+
+@pytest.mark.parametrize("bad_number", [float("nan"), float("inf"), float("-inf")])
+def test_active_learning_rejects_nonfinite_metadata_before_persistence(
+    database: Database,
+    settings: Settings,
+    bad_number: float,
+) -> None:
+    CaptureService(database, settings).run_fixture()
+    service = ActiveLearningService(database, settings)
+
+    with pytest.raises(ValueError):
+        service.select(
+            [_active_case(metadata={"nested": {"bad_number": bad_number}})],
+            target="caption",
+            limit=1,
+        )
+    with database.session() as session:
+        assert session.scalar(select(func.count(ActiveLearningSelection.id))) == 0
+
+
+@pytest.mark.parametrize("bad_number", [float("nan"), float("inf"), float("-inf")])
+def test_active_learning_export_never_writes_nonfinite_legacy_metadata(
+    database: Database,
+    settings: Settings,
+    tmp_path: Path,
+    bad_number: float,
+) -> None:
+    CaptureService(database, settings).run_fixture()
+    service = ActiveLearningService(database, settings)
+    selected = service.select([_active_case(metadata={"safe": 1})], target="caption", limit=1)
+    with database.session() as session:
+        row = session.scalar(select(ActiveLearningSelection))
+        assert row is not None
+        rationale = json.loads(row.rationale_json)
+        rationale["metadata"]["bad_number"] = bad_number
+        row.rationale_json = json.dumps(rationale, sort_keys=True)
+
+    output = tmp_path / "active-learning.json"
+    with pytest.raises(ValueError, match="not JSON compliant"):
+        service.export(int(selected["batch_id"]), output)
+    assert not output.exists()
+
+
+def test_active_learning_preserves_unicode_zero_and_empty_metadata(
+    database: Database,
+    settings: Settings,
+    tmp_path: Path,
+) -> None:
+    CaptureService(database, settings).run_fixture()
+    service = ActiveLearningService(database, settings)
+    metadata = {
+        "unicode": "café 🚀",
+        "zero": 0,
+        "negative_zero": -0.0,
+        "empty_dict": {},
+        "empty_list": [],
+        "false": False,
+    }
+    selected = service.select([_active_case(metadata=metadata)], target="caption", limit=1)
+    output = service.export(int(selected["batch_id"]), tmp_path / "active-learning.json")
+
+    exported = json.loads(output.read_text(encoding="utf-8"))
+    assert exported["selections"][0]["rationale"]["metadata"] == metadata
