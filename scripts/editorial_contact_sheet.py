@@ -8,6 +8,8 @@ from typing import Any
 
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
+from runway.db.identifiers import validate_database_id
+
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Render Runway editorial QA contact sheets.")
@@ -22,6 +24,13 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+def _database_id(value: int, *, name: str) -> int:
+    try:
+        return validate_database_id(value, name=name)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
+
+
 def load_rows(connection: sqlite3.Connection, args: argparse.Namespace) -> list[dict[str, Any]]:
     connection.row_factory = sqlite3.Row
     if args.candidate_run is not None or args.candidate_ids:
@@ -29,11 +38,11 @@ def load_rows(connection: sqlite3.Connection, args: argparse.Namespace) -> list[
         where_clause: str
         if args.candidate_run is not None:
             where_clause = "c.search_run_id = ?"
-            parameters = [args.candidate_run]
+            parameters = [_database_id(args.candidate_run, name="--candidate-run")]
         else:
             try:
                 parameters = [
-                    int(value.strip())
+                    _database_id(int(value.strip()), name="--candidate-ids")
                     for value in str(args.candidate_ids).split(",")
                     if value.strip()
                 ]
@@ -66,11 +75,11 @@ def load_rows(connection: sqlite3.Connection, args: argparse.Namespace) -> list[
             }
             for row in rows
         ]
-    parameters: list[int] = [args.proposal_min_id]
+    parameters: list[int] = [_database_id(args.proposal_min_id, name="--proposal-min-id")]
     maximum = ""
     if args.proposal_max_id is not None:
         maximum = " AND p.id <= ?"
-        parameters.append(args.proposal_max_id)
+        parameters.append(_database_id(args.proposal_max_id, name="--proposal-max-id"))
     rows = connection.execute(
         f"""
         SELECT p.id, p.status, p.recommended_caption, p.alternative_captions_json,

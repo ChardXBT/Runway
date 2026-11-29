@@ -6,7 +6,7 @@ import shutil
 import threading
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from datetime import UTC, date, datetime, time, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -19,6 +19,16 @@ from runway.captions.service import CaptionService
 from runway.config import Settings
 from runway.db.base import Database
 from runway.db.identifiers import validate_database_id
+from runway.db.job_leases import (
+    LeaseLost,
+    RunLeaseHeartbeat,
+    complete_stale_run,
+    finish_owned_run,
+    lease_claim_fields,
+    new_owner_token,
+    run_lease_expired,
+    update_owned_run,
+)
 from runway.db.models import (
     CandidateImage,
     CaptionFeedback,
@@ -37,6 +47,12 @@ from runway.domain.state_machine import attempt_status_of, require_transition
 from runway.intelligence.exposure_bias import CandidateExposureService
 from runway.intelligence.retrieval import RetrievalService
 from runway.intelligence.slate_optimization import CandidateSlateOptimizer
+from runway.proposals.schedule_slots import (
+    RESERVING_PROPOSAL_STATUSES,
+    claim_next_available_slot,
+    planned_channel_datetime,
+    release_lineup_slot_claim,
+)
 from runway.ranking.diversity import fingerprint_from_candidate
 
 logger = logging.getLogger(__name__)
@@ -72,6 +88,8 @@ class ProposalService:
         if days < 1 or days > 500:
             raise ValueError("option count must be between 1 and 500")
         self._recover_stale_generation_runs()
+        owner_token = new_owner_token()
+        lease = lease_claim_fields(owner_token)
         timezone_name, default_time = self._schedule_config()
         timezone = ZoneInfo(timezone_name)
         local_start = start_date or (datetime.now(timezone).date() + timedelta(days=1))
@@ -156,6 +174,10 @@ class ProposalService:
                 days=days,
                 status=RunStatus.RUNNING.value,
                 selection_diagnostics_json="{}",
+                owner_token=owner_token,
+                heartbeat_at=lease["heartbeat_at"],
+                lease_expires_at=lease["lease_expires_at"],
+                lease_version=lease["lease_version"],
             )
             session.add(run)
             session.flush()
@@ -169,147 +191,167 @@ class ProposalService:
                 {"days": days, "start_date": local_start.isoformat()},
             )
 
-        created_ids: list[int] = []
-        candidate_index = 0
+        heartbeat = RunLeaseHeartbeat(self.database, GenerationRun, run_id, owner_token)
+        heartbeat.start()
         try:
-            selection_slate = self.diversity.select(
-                available_candidates,
-                anchors=anchor_candidates,
-                session_key=f"generation:{run_id}",
-                primary_franchise=primary_franchise,
-                minimum_primary_share=self.settings.discovery_primary_topic_query_share,
-                franchise_history=franchise_history,
-            )
-            with self.database.session() as session:
-                loaded_run = session.get(GenerationRun, run_id)
-                if loaded_run is not None:
-                    loaded_run.selection_diagnostics_json = json.dumps(
-                        selection_slate.diagnostics,
-                        sort_keys=True,
-                    )
-            candidates = list(selection_slate.candidates)
-            if not candidates and missing_count:
-                raise NoDistinctCandidateError(
-                    "no sufficiently distinct unused candidate is available after active-"
-                    "representation slate optimization"
+            created_ids: list[int] = []
+            candidate_index = 0
+            try:
+                heartbeat.require()
+                selection_slate = self.diversity.select(
+                    available_candidates,
+                    anchors=anchor_candidates,
+                    session_key=f"generation:{run_id}",
+                    primary_franchise=primary_franchise,
+                    minimum_primary_share=self.settings.discovery_primary_topic_query_share,
+                    franchise_history=franchise_history,
                 )
-            self.candidate_exposures.record_selection_pool(
-                channel_id=channel_id,
-                candidate_ids=[candidate.id for candidate in available_candidates],
-                selected_ids=[candidate.id for candidate in candidates],
-                session_key=f"generation:{run_id}",
-                diagnostics=selection_slate.diagnostics,
-                exploration_policy="deterministic_slate_v5",
-                randomized=False,
-            )
-            for offset in range(days):
-                planned_date = local_start + timedelta(days=offset)
-                planned_at = self._planned_datetime(planned_date, timezone_name, default_time)
                 with self.database.session() as session:
-                    existing = session.scalar(
-                        select(Proposal).where(
-                            Proposal.channel_id == channel_id,
-                            Proposal.planned_publish_at == planned_at.isoformat(),
-                        )
-                    )
-                if existing is not None:
-                    created_ids.append(existing.id)
-                    continue
-
-                captions = None
-                candidate = None
-                while candidate_index < len(candidates):
-                    current_candidate = candidates[candidate_index]
-                    candidate_index += 1
-                    current_captions = await self.caption_service.generate(current_candidate.id)
-                    if current_captions.abstained:
-                        continue
-                    candidate = current_candidate
-                    captions = current_captions
-                    break
-                if candidate is None or captions is None:
-                    break
-                context = self.retrieval.context_for_candidate(
-                    candidate.media_asset_id,
-                    candidate_id=candidate.id,
-                )
-                backup_ids: list[int] = []
-                remaining_candidates = candidates[candidate_index:]
-                if remaining_candidates:
-                    backup_ids = [value.id for value in remaining_candidates[:2]]
-                with self.database.session() as session:
-                    current = session.get(CandidateImage, candidate.id)
-                    if current is None or current.hard_rejection_reason:
-                        raise ValueError(f"candidate {candidate.id} became unavailable")
-                    proposal = Proposal(
-                        generation_run_id=run_id,
-                        channel_id=channel_id,
-                        candidate_image_id=current.id,
-                        caption_slate_id=captions.slate_id,
-                        backup_candidate_ids_json=json.dumps(backup_ids),
-                        planned_publish_at=planned_at.isoformat(),
-                        recommended_caption=captions.recommended,
-                        alternative_captions_json=json.dumps(captions.alternatives),
-                        caption_rationale=captions.rationale,
-                        caption_confidence=captions.confidence,
-                        caption_reference_post_ids_json=json.dumps(
-                            captions.referenced_historical_post_ids
-                        ),
-                        factual_uncertainty_warning=captions.factual_uncertainty_warning,
-                        final_caption=captions.recommended,
-                        status=ProposalStatus.GENERATING.value,
-                        selection_reason=current.selection_reason,
-                        style_score=current.style_score,
-                        novelty_score=current.novelty_score,
-                        quality_score=current.quality_score,
-                        closest_historical_matches_json=json.dumps(
-                            context["visual_examples"], default=str
-                        ),
-                        warnings_json=current.soft_warnings_json,
-                    )
-                    session.add(proposal)
-                    session.flush()
-                    if captions.slate_id is not None:
-                        caption_slate = session.get(CaptionSlate, captions.slate_id)
-                        if caption_slate is None or caption_slate.channel_id != channel_id:
-                            raise ValueError("caption slate is missing or outside the channel")
-                        caption_slate.proposal_id = proposal.id
-                    self._event(
+                    if not update_owned_run(
                         session,
-                        proposal.id,
-                        "proposal_created",
-                        {},
+                        GenerationRun,
+                        run_id,
+                        owner_token,
                         {
-                            "status": ProposalStatus.GENERATING.value,
-                            "candidate_image_id": current.id,
-                            "planned_publish_at": planned_at.isoformat(),
+                            "selection_diagnostics_json": json.dumps(
+                                selection_slate.diagnostics,
+                                sort_keys=True,
+                            )
                         },
+                    ):
+                        raise LeaseLost(f"generation run {run_id} lease is no longer owned")
+                candidates = list(selection_slate.candidates)
+                if not candidates and missing_count:
+                    raise NoDistinctCandidateError(
+                        "no sufficiently distinct unused candidate is available after active-"
+                        "representation slate optimization"
                     )
-                    self._transition(
-                        session, proposal, ProposalStatus.NEEDS_REVIEW, "generation_completed"
-                    )
-                    created_ids.append(proposal.id)
-            target_met = len(created_ids) == days
-            with self.database.session() as session:
-                loaded_run = session.get(GenerationRun, run_id)
-                if loaded_run:
-                    loaded_run.status = (
-                        RunStatus.COMPLETED.value if target_met else RunStatus.FAILED.value
-                    )
-                    loaded_run.completed_at = datetime.now(UTC)
-                    loaded_run.error_summary = (
-                        None
-                        if target_met
-                        else (
-                            f"Generated {len(created_ids)} of {days} requested proposal dates; "
-                            "the remaining safe slate was exhausted or abstained."
+                self.candidate_exposures.record_selection_pool(
+                    channel_id=channel_id,
+                    candidate_ids=[candidate.id for candidate in available_candidates],
+                    selected_ids=[candidate.id for candidate in candidates],
+                    session_key=f"generation:{run_id}",
+                    diagnostics=selection_slate.diagnostics,
+                    exploration_policy="deterministic_slate_v5",
+                    randomized=False,
+                )
+                for offset in range(days):
+                    heartbeat.require()
+                    planned_date = local_start + timedelta(days=offset)
+                    planned_at = self._planned_datetime(planned_date, timezone_name, default_time)
+                    with self.database.session() as session:
+                        existing = session.scalar(
+                            select(Proposal).where(
+                                Proposal.channel_id == channel_id,
+                                Proposal.planned_publish_at == planned_at.isoformat(),
+                            )
                         )
+                    if existing is not None:
+                        created_ids.append(existing.id)
+                        continue
+
+                    captions = None
+                    candidate = None
+                    while candidate_index < len(candidates):
+                        current_candidate = candidates[candidate_index]
+                        candidate_index += 1
+                        current_captions = await self.caption_service.generate(current_candidate.id)
+                        if current_captions.abstained:
+                            continue
+                        candidate = current_candidate
+                        captions = current_captions
+                        break
+                    if candidate is None or captions is None:
+                        break
+                    context = self.retrieval.context_for_candidate(
+                        candidate.media_asset_id,
+                        candidate_id=candidate.id,
                     )
+                    backup_ids: list[int] = []
+                    remaining_candidates = candidates[candidate_index:]
+                    if remaining_candidates:
+                        backup_ids = [value.id for value in remaining_candidates[:2]]
+                    with self.database.session() as session:
+                        current = session.get(CandidateImage, candidate.id)
+                        if current is None or current.hard_rejection_reason:
+                            raise ValueError(f"candidate {candidate.id} became unavailable")
+                        proposal = Proposal(
+                            generation_run_id=run_id,
+                            channel_id=channel_id,
+                            candidate_image_id=current.id,
+                            caption_slate_id=captions.slate_id,
+                            backup_candidate_ids_json=json.dumps(backup_ids),
+                            planned_publish_at=planned_at.isoformat(),
+                            recommended_caption=captions.recommended,
+                            alternative_captions_json=json.dumps(captions.alternatives),
+                            caption_rationale=captions.rationale,
+                            caption_confidence=captions.confidence,
+                            caption_reference_post_ids_json=json.dumps(
+                                captions.referenced_historical_post_ids
+                            ),
+                            factual_uncertainty_warning=captions.factual_uncertainty_warning,
+                            final_caption=captions.recommended,
+                            status=ProposalStatus.GENERATING.value,
+                            selection_reason=current.selection_reason,
+                            style_score=current.style_score,
+                            novelty_score=current.novelty_score,
+                            quality_score=current.quality_score,
+                            closest_historical_matches_json=json.dumps(
+                                context["visual_examples"], default=str
+                            ),
+                            warnings_json=current.soft_warnings_json,
+                        )
+                        session.add(proposal)
+                        session.flush()
+                        if captions.slate_id is not None:
+                            caption_slate = session.get(CaptionSlate, captions.slate_id)
+                            if caption_slate is None or caption_slate.channel_id != channel_id:
+                                raise ValueError("caption slate is missing or outside the channel")
+                            caption_slate.proposal_id = proposal.id
+                        self._event(
+                            session,
+                            proposal.id,
+                            "proposal_created",
+                            {},
+                            {
+                                "status": ProposalStatus.GENERATING.value,
+                                "candidate_image_id": current.id,
+                                "planned_publish_at": planned_at.isoformat(),
+                            },
+                        )
+                        self._transition(
+                            session, proposal, ProposalStatus.NEEDS_REVIEW, "generation_completed"
+                        )
+                        created_ids.append(proposal.id)
+                target_met = len(created_ids) == days
+                with self.database.session() as session:
+                    if not finish_owned_run(
+                        session,
+                        GenerationRun,
+                        run_id,
+                        owner_token,
+                        {
+                            "status": (
+                                RunStatus.COMPLETED.value if target_met else RunStatus.FAILED.value
+                            ),
+                            "completed_at": datetime.now(UTC),
+                            "error_summary": (
+                                None
+                                if target_met
+                                else (
+                                    f"Generated {len(created_ids)} of {days} requested "
+                                    "proposal dates; "
+                                    "the remaining safe slate was exhausted or abstained."
+                                )
+                            ),
+                        },
+                    ):
+                        raise LeaseLost(f"generation run {run_id} lease is no longer owned")
                     audit(
                         session,
                         "generation_completed" if target_met else "generation_partial",
                         "generation_run",
-                        loaded_run.id,
+                        run_id,
                         {
                             "proposal_ids": created_ids,
                             "requested_count": days,
@@ -317,26 +359,40 @@ class ProposalService:
                             "target_met": target_met,
                         },
                     )
-        except Exception as exc:
-            with self.database.session() as session:
-                loaded_run = session.get(GenerationRun, run_id)
-                if loaded_run:
-                    loaded_run.status = RunStatus.FAILED.value
-                    loaded_run.completed_at = datetime.now(UTC)
-                    loaded_run.error_summary = f"{type(exc).__name__}: {exc}"
-            raise
-        return {
-            "generation_run_id": run_id,
-            "status": "completed" if target_met else "partial",
-            "proposal_ids": created_ids,
-            "start_date": local_start.isoformat(),
-            "days": days,
-            "requested_count": days,
-            "fulfilled_count": len(created_ids),
-            "unfilled_count": max(0, days - len(created_ids)),
-            "timezone": timezone_name,
-            "local_time": default_time,
-        }
+            except LeaseLost:
+                raise
+            except Exception as exc:
+                with self.database.session() as session:
+                    if not finish_owned_run(
+                        session,
+                        GenerationRun,
+                        run_id,
+                        owner_token,
+                        {
+                            "status": RunStatus.FAILED.value,
+                            "completed_at": datetime.now(UTC),
+                            "error_summary": f"{type(exc).__name__}: {exc}",
+                        },
+                    ):
+                        logger.warning(
+                            "generation run %s terminal write skipped because ownership was lost",
+                            run_id,
+                        )
+                raise
+            return {
+                "generation_run_id": run_id,
+                "status": "completed" if target_met else "partial",
+                "proposal_ids": created_ids,
+                "start_date": local_start.isoformat(),
+                "days": days,
+                "requested_count": days,
+                "fulfilled_count": len(created_ids),
+                "unfilled_count": max(0, days - len(created_ids)),
+                "timezone": timezone_name,
+                "local_time": default_time,
+            }
+        finally:
+            heartbeat.stop()
 
     def _recover_stale_generation_runs(self) -> int:
         """Close abandoned generation runs without touching an active long batch."""
@@ -352,27 +408,31 @@ class ProposalService:
                 )
             ).all()
             for row in rows:
-                # Large batches can legitimately take many hours because every proposal
-                # passes through discovery, multimodal verification, and caption review.
-                # Keep the six-hour floor for short jobs, then budget three minutes per
-                # requested option so a new request cannot kill a healthy long batch.
+                # Legacy rows predate persisted leases, so they retain the
+                # size-adjusted wall-clock fallback. Leased rows are controlled
+                # by heartbeat expiry instead: a healthy 30-hour batch renews
+                # its lease, while a crashed ten-minute-old batch times out.
                 abandonment_window = timedelta(
                     hours=6,
                     minutes=min(max(row.days, 1), 500) * 3,
                 )
-                started_at = row.started_at
-                if started_at.tzinfo is None:
-                    started_at = started_at.replace(tzinfo=UTC)
-                else:
-                    started_at = started_at.astimezone(UTC)
-                if now - started_at <= abandonment_window:
+                if not run_lease_expired(row, now, fallback_after=abandonment_window):
                     continue
-                row.status = RunStatus.FAILED.value
-                row.completed_at = now
-                row.error_summary = (
-                    "Recovered abandoned generation run after its size-adjusted "
-                    "completion window elapsed."
-                )
+                if not complete_stale_run(
+                    session,
+                    GenerationRun,
+                    row.id,
+                    owner_token=row.owner_token,
+                    lease_version=row.lease_version,
+                    values={
+                        "status": RunStatus.FAILED.value,
+                        "completed_at": now,
+                        "error_summary": (
+                            "Recovered abandoned generation run without a valid lease."
+                        ),
+                    },
+                ):
+                    continue
                 audit(
                     session,
                     "generation_stale_run_recovered",
@@ -381,7 +441,9 @@ class ProposalService:
                     {
                         "started_at": row.started_at.isoformat(),
                         "requested_count": row.days,
-                        "abandonment_window_seconds": int(abandonment_window.total_seconds()),
+                        "owner_token_present": row.owner_token is not None,
+                        "lease_version": row.lease_version,
+                        "legacy_fallback_window_seconds": int(abandonment_window.total_seconds()),
                     },
                 )
                 recovered += 1
@@ -628,15 +690,7 @@ class ProposalService:
         first_slot = self._planned_datetime(first_date, timezone_name, default_time)
         if first_slot <= now + timedelta(minutes=5):
             first_date += timedelta(days=1)
-        reserving_statuses = {
-            ProposalStatus.APPROVED.value,
-            ProposalStatus.INTERNALLY_SCHEDULED.value,
-            ProposalStatus.PUBLISHING.value,
-            ProposalStatus.EXTERNALLY_SCHEDULED.value,
-            ProposalStatus.PUBLISH_UNVERIFIED.value,
-            ProposalStatus.PUBLISHED.value,
-            ProposalStatus.PUBLISH_FAILED.value,
-        }
+        reserving_statuses = RESERVING_PROPOSAL_STATUSES
         with self.database.session() as session:
             channel_id = self._channel_id(session)
             statement = select(Proposal.scheduled_publish_at).where(
@@ -800,8 +854,8 @@ class ProposalService:
         validate_database_id(proposal_id, name="proposal_id")
         decision_event_id: int | None = None
         with self._schedule_lock:
-            scheduled_for = self.next_available_slot(exclude_proposal_id=proposal_id)
-            with self.database.session() as session:
+            timezone_name, default_time = self._schedule_config()
+            with self.database.immediate_session() as session:
                 proposal = self._get(session, proposal_id)
                 if not proposal.final_caption.strip():
                     raise ValueError("proposal cannot be approved without a final caption")
@@ -809,6 +863,15 @@ class ProposalService:
                 media = session.get(MediaAsset, candidate.media_asset_id) if candidate else None
                 if candidate is None or media is None:
                     raise ValueError("proposal cannot be approved without a local candidate image")
+                source = self.settings.resolved_data_dir / media.local_path
+                if not source.is_file():
+                    raise ValueError("approved media file is missing")
+                scheduled_for = claim_next_available_slot(
+                    session,
+                    proposal,
+                    timezone_name=timezone_name,
+                    default_time=default_time,
+                )
                 old_slot = proposal.scheduled_publish_at
                 proposal.scheduled_publish_at = scheduled_for.isoformat()
                 self._event(
@@ -827,9 +890,6 @@ class ProposalService:
                 decision_event_id = event.id
                 proposal.approved_at = datetime.now(UTC)
                 proposal.rejected_at = None
-                source = self.settings.resolved_data_dir / media.local_path
-                if not source.is_file():
-                    raise ValueError("approved media file is missing")
                 extension = Path(media.local_path).suffix
                 relative = Path("media") / "approved" / f"{media.sha256}{extension}"
                 destination = self.settings.resolved_data_dir / relative
@@ -908,8 +968,8 @@ class ProposalService:
         caption_changed = False
 
         with self._schedule_lock:
-            scheduled_for = self.next_available_slot(exclude_proposal_id=proposal_id)
-            with self.database.session() as session:
+            timezone_name, default_time = self._schedule_config()
+            with self.database.immediate_session() as session:
                 proposal = self._get(session, proposal_id)
                 self._require_status(
                     proposal,
@@ -925,6 +985,12 @@ class ProposalService:
                     raise ValueError(
                         "proposal cannot be accepted because its local image is missing"
                     )
+                scheduled_for = claim_next_available_slot(
+                    session,
+                    proposal,
+                    timezone_name=timezone_name,
+                    default_time=default_time,
+                )
 
                 original_caption = proposal.final_caption
                 generated_caption = proposal.recommended_caption
@@ -1566,13 +1632,7 @@ class ProposalService:
     ) -> datetime:
         if timezone_name is None or default_time is None:
             timezone_name, default_time = self._schedule_config()
-        hour, minute = (int(value) for value in default_time.split(":"))
-        zone = ZoneInfo(timezone_name)
-        wall_time = datetime.combine(target_date, time(hour=hour, minute=minute), tzinfo=zone)
-        # A post time inside a spring-forward gap (02:30 on a DST change day)
-        # does not exist; the UTC round trip moves it to the real instant
-        # (03:30 local) and leaves every existing wall time unchanged.
-        return wall_time.astimezone(UTC).astimezone(zone)
+        return planned_channel_datetime(target_date, timezone_name, default_time)
 
     def _schedule_config(self) -> tuple[str, str]:
         with self.database.session() as session:
@@ -1694,6 +1754,7 @@ class ProposalService:
     ) -> None:
         if proposal.scheduled_publish_at is None:
             return
+        release_lineup_slot_claim(session, proposal.id)
         old_slot = proposal.scheduled_publish_at
         proposal.scheduled_publish_at = None
         self._event(

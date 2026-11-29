@@ -13,9 +13,11 @@ import tempfile
 import urllib.request
 from datetime import date
 from pathlib import Path
+from typing import TypeVar
 
 import typer
 from PIL import Image, ImageDraw
+from pydantic import BaseModel, ValidationError
 from sqlalchemy import create_engine, func, select
 from sqlalchemy.engine import Engine
 
@@ -26,6 +28,7 @@ from runway.capture.service import CaptureService
 from runway.catalog.service import CatalogService
 from runway.config import get_settings
 from runway.db import initialize_database
+from runway.db.identifiers import SQLITE_INT64_MAX
 from runway.discovery.service import DiscoveryService
 from runway.evaluation.checksums import canonical_text_sha256
 from runway.evaluation.datasets import DatasetRepository
@@ -157,6 +160,19 @@ def _load_json_list_or_field(
     return value
 
 
+ModelT = TypeVar("ModelT", bound=BaseModel)
+
+
+def _load_model_list(path: Path, *, field: str, model_type: type[ModelT]) -> list[ModelT]:
+    try:
+        return [
+            model_type.model_validate(value)
+            for value in _load_json_list_or_field(path, field=field)
+        ]
+    except ValidationError as exc:
+        raise typer.BadParameter(f"invalid {field} in {path}: {exc}") from exc
+
+
 def _read_only_schema_engine(database_path: Path) -> Engine:
     path = database_path.resolve()
     if not path.is_file():
@@ -248,7 +264,7 @@ def database_intelligence_doctor(
 
 @representations_app.command("status")
 def representation_status(
-    set_id: int | None = typer.Option(None, min=1),
+    set_id: int | None = typer.Option(None, min=1, max=SQLITE_INT64_MAX),
 ) -> None:
     """Show exact set coverage and active resolution state."""
     from runway.intelligence.neural_providers import configured_provider_registry
@@ -297,7 +313,7 @@ def representation_plan(
 
 @representations_app.command("backfill")
 def representation_backfill(
-    set_id: int = typer.Option(..., min=1),
+    set_id: int = typer.Option(..., min=1, max=SQLITE_INT64_MAX),
     batch_size: int = typer.Option(100, min=1, max=10000),
     until_complete: bool = typer.Option(
         False,
@@ -330,7 +346,7 @@ def representation_backfill(
 
 @representations_app.command("verify")
 def representation_verify(
-    set_id: int = typer.Option(..., min=1),
+    set_id: int = typer.Option(..., min=1, max=SQLITE_INT64_MAX),
 ) -> None:
     """Validate exact coverage, hashes, dimensions, and provider identity."""
     from runway.intelligence.neural_providers import configured_provider_registry
@@ -350,7 +366,7 @@ def representation_verify(
 
 @representations_app.command("activate")
 def representation_activate(
-    set_id: int = typer.Option(..., min=1),
+    set_id: int = typer.Option(..., min=1, max=SQLITE_INT64_MAX),
     reason: str = typer.Option(..., min=3),
     gate_results: Path = typer.Option(
         ...,
@@ -383,8 +399,8 @@ def representation_activate(
 
 @representations_app.command("rollback")
 def representation_rollback(
-    set_id: int = typer.Option(..., min=1),
-    to_set_id: int | None = typer.Option(None, min=1),
+    set_id: int = typer.Option(..., min=1, max=SQLITE_INT64_MAX),
+    to_set_id: int | None = typer.Option(None, min=1, max=SQLITE_INT64_MAX),
     reason: str = typer.Option(..., min=3),
     yes: bool = typer.Option(False, "--yes"),
 ) -> None:
@@ -406,7 +422,7 @@ def representation_rollback(
 
 @annotations_app.command("status")
 def annotation_refresh_status(
-    run_id: int | None = typer.Option(None, min=1),
+    run_id: int | None = typer.Option(None, min=1, max=SQLITE_INT64_MAX),
 ) -> None:
     """Show annotation-refresh checkpoint and coverage state."""
     from runway.db.models import AnnotationRefreshRun
@@ -451,7 +467,7 @@ def annotation_refresh_plan(
 
 @annotations_app.command("backfill")
 def annotation_refresh_backfill(
-    run_id: int = typer.Option(..., min=1),
+    run_id: int = typer.Option(..., min=1, max=SQLITE_INT64_MAX),
     batch_size: int = typer.Option(5, min=1, max=100),
     allow_model_calls: bool = typer.Option(
         False,
@@ -476,7 +492,7 @@ def annotation_refresh_backfill(
 
 @annotations_app.command("verify")
 def annotation_refresh_verify(
-    run_id: int = typer.Option(..., min=1),
+    run_id: int = typer.Option(..., min=1, max=SQLITE_INT64_MAX),
 ) -> None:
     """Verify annotation-refresh coverage without replacing older versions."""
     from runway.intelligence.annotation_refresh import AnnotationRefreshService
@@ -592,7 +608,7 @@ def preference_train(
 
 @preference_app.command("evaluate")
 def preference_evaluate(
-    model_id: int = typer.Option(..., min=1),
+    model_id: int = typer.Option(..., min=1, max=SQLITE_INT64_MAX),
 ) -> None:
     """Inspect persisted train/validation/test and calibration metrics."""
     from runway.captions.preference_models import PreferenceModelService
@@ -605,7 +621,7 @@ def preference_evaluate(
 
 @preference_app.command("activate")
 def preference_activate(
-    model_id: int = typer.Option(..., min=1),
+    model_id: int = typer.Option(..., min=1, max=SQLITE_INT64_MAX),
     reason: str = typer.Option(..., min=3),
     gate_results: Path = typer.Option(..., exists=True, dir_okay=False),
     yes: bool = typer.Option(False, "--yes"),
@@ -630,7 +646,7 @@ def preference_activate(
 
 @preference_app.command("rollback")
 def preference_rollback(
-    model_id: int = typer.Option(..., min=1),
+    model_id: int = typer.Option(..., min=1, max=SQLITE_INT64_MAX),
     reason: str = typer.Option(..., min=3),
     yes: bool = typer.Option(False, "--yes"),
 ) -> None:
@@ -754,7 +770,7 @@ def intelligence_runs_list(
 
 @runs_app.command("show")
 def intelligence_runs_show(
-    run_id: int = typer.Option(..., min=1),
+    run_id: int = typer.Option(..., min=1, max=SQLITE_INT64_MAX),
 ) -> None:
     """Inspect typed steps, budgets, usage, errors, and artifact links."""
     from runway.intelligence.agent_harness import IntelligenceAgentHarness
@@ -783,10 +799,7 @@ def intelligence_study_plan(
 
     if target not in {"caption", "image", "pairing"}:
         raise typer.BadParameter("target must be caption, image, or pairing")
-    parsed = [
-        BlindStudyCasePlan.model_validate(value)
-        for value in _load_json_list_or_field(cases, field="cases")
-    ]
+    parsed = _load_model_list(cases, field="cases", model_type=BlindStudyCasePlan)
     settings = get_settings()
     database = initialize_database(settings)
     result = BlindStudyService(database, settings).plan(
@@ -801,7 +814,7 @@ def intelligence_study_plan(
 
 @study_app.command("export")
 def intelligence_study_export(
-    study_id: int = typer.Option(..., min=1),
+    study_id: int = typer.Option(..., min=1, max=SQLITE_INT64_MAX),
     output: Path = typer.Option(...),
     minimum_cases: int = typer.Option(50, min=1),
 ) -> None:
@@ -820,7 +833,7 @@ def intelligence_study_export(
 
 @study_app.command("import")
 def intelligence_study_import(
-    study_id: int = typer.Option(..., min=1),
+    study_id: int = typer.Option(..., min=1, max=SQLITE_INT64_MAX),
     review: Path = typer.Option(..., exists=True, dir_okay=False),
     review_session: str = typer.Option(..., min=1),
     reviewer_label: str = typer.Option("local-creator", min=1),
@@ -831,10 +844,7 @@ def intelligence_study_import(
         BlindStudyService,
     )
 
-    parsed = [
-        BlindStudyImportResponse.model_validate(value)
-        for value in _load_json_list_or_field(review, field="responses")
-    ]
+    parsed = _load_model_list(review, field="responses", model_type=BlindStudyImportResponse)
     settings = get_settings()
     database = initialize_database(settings)
     result = BlindStudyService(database, settings).import_responses(
@@ -848,7 +858,7 @@ def intelligence_study_import(
 
 @study_app.command("status")
 def intelligence_study_status(
-    study_id: int = typer.Option(..., min=1),
+    study_id: int = typer.Option(..., min=1, max=SQLITE_INT64_MAX),
 ) -> None:
     """Show case, response, split, and export readiness."""
     from runway.intelligence.studies import BlindStudyService
@@ -866,7 +876,7 @@ def intelligence_study_status(
 
 @study_app.command("report")
 def intelligence_study_report(
-    study_id: int = typer.Option(..., min=1),
+    study_id: int = typer.Option(..., min=1, max=SQLITE_INT64_MAX),
 ) -> None:
     """Report descriptive human outcomes without fabricating significance."""
     from runway.intelligence.studies import BlindStudyService
@@ -895,10 +905,15 @@ def intelligence_active_learning_select(
         ActiveLearningService,
     )
 
+    parsed = (
+        _load_model_list(cases, field="cases", model_type=ActiveLearningCase)
+        if cases is not None
+        else None
+    )
     settings = get_settings()
     database = initialize_database(settings)
     service = ActiveLearningService(database, settings)
-    if cases is None:
+    if parsed is None:
         if target != "caption":
             raise typer.BadParameter(
                 "automatic selection currently supports caption slates; "
@@ -906,10 +921,6 @@ def intelligence_active_learning_select(
             )
         result = service.select_caption_slates(limit=limit, seed=seed)
     else:
-        parsed = [
-            ActiveLearningCase.model_validate(value)
-            for value in _load_json_list_or_field(cases, field="cases")
-        ]
         result = service.select(
             parsed,
             target=target,  # type: ignore[arg-type]
@@ -921,7 +932,7 @@ def intelligence_active_learning_select(
 
 @active_learning_app.command("export")
 def intelligence_active_learning_export(
-    batch_id: int = typer.Option(..., min=1),
+    batch_id: int = typer.Option(..., min=1, max=SQLITE_INT64_MAX),
     output: Path = typer.Option(...),
 ) -> None:
     """Export a persisted active-learning queue for human labeling."""
@@ -942,10 +953,7 @@ def intelligence_arena_plan(
     """Persist a fixed-identity, same-image, three-arm arena plan."""
     from runway.intelligence.frontier_arena import ArenaCasePlan, FrontierArenaService
 
-    parsed = [
-        ArenaCasePlan.model_validate(value)
-        for value in _load_json_list_or_field(cases, field="cases")
-    ]
+    parsed = _load_model_list(cases, field="cases", model_type=ArenaCasePlan)
     settings = get_settings()
     database = initialize_database(settings)
     result = FrontierArenaService(database, settings).plan(
@@ -959,7 +967,7 @@ def intelligence_arena_plan(
 
 @arena_app.command("export")
 def intelligence_arena_export(
-    study_id: int = typer.Option(..., min=1),
+    study_id: int = typer.Option(..., min=1, max=SQLITE_INT64_MAX),
     output: Path = typer.Option(...),
 ) -> None:
     """Export a provenance-blind three-caption creator review file."""
@@ -972,7 +980,7 @@ def intelligence_arena_export(
 
 @arena_app.command("import")
 def intelligence_arena_import(
-    study_id: int = typer.Option(..., min=1),
+    study_id: int = typer.Option(..., min=1, max=SQLITE_INT64_MAX),
     review: Path = typer.Option(..., exists=True, dir_okay=False),
     review_session: str = typer.Option(..., min=1),
     reviewer_label: str = typer.Option("local-creator", min=1),
@@ -983,10 +991,7 @@ def intelligence_arena_import(
         FrontierArenaService,
     )
 
-    parsed = [
-        ArenaResponseImport.model_validate(value)
-        for value in _load_json_list_or_field(review, field="responses")
-    ]
+    parsed = _load_model_list(review, field="responses", model_type=ArenaResponseImport)
     settings = get_settings()
     database = initialize_database(settings)
     result = FrontierArenaService(database, settings).import_responses(
@@ -999,7 +1004,9 @@ def intelligence_arena_import(
 
 
 @arena_app.command("status")
-def intelligence_arena_status(study_id: int = typer.Option(..., min=1)) -> None:
+def intelligence_arena_status(
+    study_id: int = typer.Option(..., min=1, max=SQLITE_INT64_MAX),
+) -> None:
     from runway.intelligence.frontier_arena import FrontierArenaService
 
     settings = get_settings()
@@ -1014,7 +1021,9 @@ def intelligence_arena_status(study_id: int = typer.Option(..., min=1)) -> None:
 
 
 @arena_app.command("report")
-def intelligence_arena_report(study_id: int = typer.Option(..., min=1)) -> None:
+def intelligence_arena_report(
+    study_id: int = typer.Option(..., min=1, max=SQLITE_INT64_MAX),
+) -> None:
     from runway.intelligence.frontier_arena import FrontierArenaService
 
     settings = get_settings()
@@ -1121,9 +1130,9 @@ def intelligence_composed_readiness() -> None:
 
 @composed_app.command("add-example")
 def intelligence_composed_add_example(
-    reference_media_id: int = typer.Option(..., min=1),
+    reference_media_id: int = typer.Option(..., min=1, max=SQLITE_INT64_MAX),
     instruction: str = typer.Option(..., min=1),
-    target_media_id: int = typer.Option(..., min=1),
+    target_media_id: int = typer.Option(..., min=1, max=SQLITE_INT64_MAX),
     label_source: str = typer.Option("policy"),
     split: str = typer.Option("development"),
     reviewed: bool = typer.Option(False, "--reviewed"),
@@ -1556,7 +1565,9 @@ def embeddings_backfill(
 
 
 @retrieval_app.command("inspect")
-def retrieval_inspect(run_id: int = typer.Option(..., min=1)) -> None:
+def retrieval_inspect(
+    run_id: int = typer.Option(..., min=1, max=SQLITE_INT64_MAX),
+) -> None:
     """Inspect considered, excluded, fused, and selected evidence."""
     settings = get_settings()
     database = initialize_database(settings)
@@ -1866,7 +1877,9 @@ def publisher_status() -> None:
 
 
 @publisher_app.command("prepare")
-def publisher_prepare(proposal_id: int = typer.Option(..., min=1)) -> None:
+def publisher_prepare(
+    proposal_id: int = typer.Option(..., min=1, max=SQLITE_INT64_MAX),
+) -> None:
     """Create a short-lived, no-submission confirmation for one proposal."""
     settings = get_settings()
     database = initialize_database(settings)
@@ -1877,7 +1890,7 @@ def publisher_prepare(proposal_id: int = typer.Option(..., min=1)) -> None:
 
 @publisher_app.command("confirm")
 def publisher_confirm(
-    attempt_id: int = typer.Option(..., min=1),
+    attempt_id: int = typer.Option(..., min=1, max=SQLITE_INT64_MAX),
     confirmation_token: str = typer.Option(..., prompt=True, hide_input=True),
     confirmation_phrase: str = typer.Option(..., prompt=True),
 ) -> None:
@@ -1895,7 +1908,9 @@ def publisher_confirm(
 
 
 @publisher_app.command("verify")
-def publisher_verify(proposal_id: int = typer.Option(..., min=1)) -> None:
+def publisher_verify(
+    proposal_id: int = typer.Option(..., min=1, max=SQLITE_INT64_MAX),
+) -> None:
     """Re-check the configured channel's Scheduled tab without resubmitting."""
     settings = get_settings()
     database = initialize_database(settings)
@@ -1995,7 +2010,7 @@ def capture_youtube_posts(
 
 @capture_app.command("reparse-snapshots")
 def reparse_snapshots(
-    run_id: int | None = typer.Option(None, min=1),
+    run_id: int | None = typer.Option(None, min=1, max=SQLITE_INT64_MAX),
     dry_run: bool = typer.Option(False),
     yes: bool = typer.Option(False, "--yes"),
 ) -> None:
@@ -2043,7 +2058,9 @@ def catalog_list(
 
 
 @catalog_app.command("show")
-def catalog_show(post_id: int) -> None:
+def catalog_show(
+    post_id: int = typer.Argument(..., min=1, max=SQLITE_INT64_MAX),
+) -> None:
     settings = get_settings()
     database = initialize_database(settings)
     try:
@@ -2289,6 +2306,8 @@ def platforms_sync(
     account: int | None = typer.Option(
         None,
         "--account",
+        min=1,
+        max=SQLITE_INT64_MAX,
         help="Sync a single connected account by id; omit to sync all connected.",
     ),
 ) -> None:

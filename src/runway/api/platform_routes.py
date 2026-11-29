@@ -69,6 +69,35 @@ INSTAGRAM_KNOWN_SCOPES = (
     "instagram_business_content_publish",
 )
 
+_PROVIDER_REVOCATION_OUTCOMES = frozenset({"revoked", "unsupported", "failed", "local_only"})
+
+
+def _metadata_dict(raw: str | None) -> dict[str, object]:
+    try:
+        value = json.loads(raw or "{}")
+    except (TypeError, json.JSONDecodeError):
+        return {}
+    if not isinstance(value, dict):
+        return {}
+    return {str(key): item for key, item in value.items()}
+
+
+def _recorded_disconnect_outcome(metadata: dict[str, object]) -> tuple[str, bool] | None:
+    audit = metadata.get("last_disconnect")
+    if not isinstance(audit, dict):
+        return None
+    outcome = audit.get("provider_revocation")
+    token_deleted = audit.get("local_token_deleted")
+    if (
+        not isinstance(outcome, str)
+        or outcome not in _PROVIDER_REVOCATION_OUTCOMES
+        or not isinstance(token_deleted, bool)
+        or not isinstance(audit.get("disconnected_at"), str)
+        or audit.get("local_disconnect") != "completed"
+    ):
+        return None
+    return outcome, token_deleted
+
 
 class ImportTokenRequest(BaseModel):
     access_token: str = Field(min_length=8, max_length=2000)
@@ -168,10 +197,7 @@ def _account_view(
     account: ConnectedAccount,
 ) -> dict[str, object]:
     granted_scopes = json.loads(account.granted_scopes_json or "[]")
-    try:
-        metadata = json.loads(account.metadata_json or "{}")
-    except json.JSONDecodeError:
-        metadata = {}
+    metadata = _metadata_dict(account.metadata_json)
     scopes_source = metadata.get("scopes_source")
     entries = capability_matrix(
         Platform(account.platform),
@@ -538,6 +564,18 @@ def build_platform_router(database: Database, settings: Settings) -> APIRouter:
                 record = session.get(ConnectedAccount, account_id)
                 if record is None:
                     raise HTTPException(status_code=404, detail="account not found")
+                metadata = _metadata_dict(record.metadata_json)
+                if record.status == "disconnected" and record.token_ref is None:
+                    recorded = _recorded_disconnect_outcome(metadata)
+                    if recorded is not None:
+                        recorded_revocation, recorded_token_deleted = recorded
+                        return {
+                            "account_id": account_id,
+                            "status": "disconnected",
+                            "local_disconnect": "completed",
+                            "local_token_deleted": recorded_token_deleted,
+                            "provider_revocation": recorded_revocation,
+                        }
                 token_ref = str(record.token_ref) if record.token_ref else None
                 token = None
                 if token_ref:
@@ -549,28 +587,63 @@ def build_platform_router(database: Database, settings: Settings) -> APIRouter:
                             account_id,
                             exc_info=True,
                         )
+                provider_revocation = "local_only"
                 if token is not None:
-                    try:
-                        registry.provider(Platform(record.platform)).revoke(token)
-                    except ProviderError as exc:
-                        logger.warning(
-                            "token revoke failed for account %s: %s",
-                            account_id,
-                            exc.detail,
-                        )
+                    provider = registry.provider(Platform(record.platform))
+                    if not provider.supports_revocation():
+                        provider_revocation = "unsupported"
+                    else:
+                        try:
+                            provider_revocation = "revoked" if provider.revoke(token) else "failed"
+                        except ProviderError as exc:
+                            # Provider details can echo token material. Audit only
+                            # the secret-free failure shape here.
+                            logger.warning(
+                                "token revoke failed for account %s "
+                                "(status=%s retryable=%s delivery_unknown=%s)",
+                                account_id,
+                                exc.status,
+                                exc.retryable,
+                                exc.delivery_unknown,
+                            )
+                            provider_revocation = "failed"
                 record.status = "disconnected"
                 record.token_ref = None
                 record.last_error = None
+                metadata["last_disconnect"] = {
+                    "disconnected_at": iso_utc(utcnow()),
+                    "local_disconnect": "completed",
+                    "local_token_deleted": False,
+                    "provider_revocation": provider_revocation,
+                }
+                record.metadata_json = json.dumps(metadata, sort_keys=True)
+            token_deleted = False
             if token_ref:
                 try:
                     registry.token_store.delete(token_ref)
+                    token_deleted = True
                 except Exception:  # noqa: BLE001
                     logger.warning(
                         "token delete failed during disconnect for account %s",
                         account_id,
                         exc_info=True,
                     )
-        return {"account_id": account_id, "status": "disconnected"}
+            if token_deleted:
+                with database.session() as session:
+                    record = session.get(ConnectedAccount, account_id)
+                    if record is not None:
+                        metadata = _metadata_dict(record.metadata_json)
+                        audit = metadata.get("last_disconnect")
+                        if isinstance(audit, dict):
+                            audit["local_token_deleted"] = True
+                            record.metadata_json = json.dumps(metadata, sort_keys=True)
+        return {
+            "account_id": account_id,
+            "status": "disconnected",
+            "local_disconnect": "completed",
+            "local_token_deleted": token_deleted,
+            "provider_revocation": provider_revocation,
+        }
 
     @router.post("/platforms/accounts/{account_id}/reconnect")
     def reconnect(account_id: DatabaseId) -> dict[str, object]:
