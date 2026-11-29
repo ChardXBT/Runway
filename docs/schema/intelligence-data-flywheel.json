@@ -9935,6 +9935,13 @@
           },
           {
             "default": null,
+            "name": "claimed_at",
+            "nullable": true,
+            "primary_key": 0,
+            "type": "DATETIME"
+          },
+          {
+            "default": null,
             "name": "completed_at",
             "nullable": true,
             "primary_key": 0,
@@ -11398,8 +11405,7 @@
     }
   },
   "contract_version": "runway-schema-contract-v1",
-"fingerprint": "281eec60d13418616ab6dcca1b75bd6223ae737776002ab357aab57504c01de0",
-  "migration": "0015_lineup_slot_claims",
+  "fingerprint": "af1977dda2bcbbf78411ccc49211826562e0de635770c71145cbab5c2a79fa93",
+  "migration": "0016_representation_backfill_claims",
   "table_count": 67
-
 }
