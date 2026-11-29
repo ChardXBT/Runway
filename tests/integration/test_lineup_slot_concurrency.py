@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import hashlib
 import multiprocessing as mp
+import threading
 import time
 import traceback
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -31,6 +33,7 @@ from runway.proposals.schedule_slots import (
 )
 from runway.proposals.service import ProposalService
 from runway.publishing.youtube import YouTubeBrowserPublisher
+from runway.services.settings import SettingsService
 
 
 def _seed_review_proposal(
@@ -259,6 +262,76 @@ def test_two_process_approval_and_acceptance_cannot_claim_the_same_lineup_date(
     finally:
         verifier_database.engine.dispose()
     assert len(dates) == 2
+
+
+@pytest.mark.parametrize("action", ["approve", "accept"])
+@pytest.mark.parametrize(
+    ("setting_field", "setting_value", "expected_zone", "expected_hour", "expected_minute"),
+    [
+        ("default_post_time", "18:30", "America/Toronto", 18, 30),
+        ("timezone", "America/Vancouver", "America/Vancouver", 10, 0),
+    ],
+)
+def test_schedule_settings_committing_before_approval_are_used(
+    database: Database,
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+    action: str,
+    setting_field: str,
+    setting_value: str,
+    expected_zone: str,
+    expected_hour: int,
+    expected_minute: int,
+) -> None:
+    proposal_id = _seed_review_proposal(
+        database,
+        settings,
+        suffix=f"settings-{action}-{setting_field}",
+        planned_offset_days=50,
+    )
+    original_immediate_session = database.immediate_session
+    approval_waiting = threading.Event()
+    allow_approval = threading.Event()
+    immediate_calls = 0
+
+    @contextmanager
+    def delayed_first_immediate_session():
+        nonlocal immediate_calls
+        immediate_calls += 1
+        if immediate_calls == 1:
+            approval_waiting.set()
+            assert allow_approval.wait(timeout=5)
+        with original_immediate_session() as session:
+            yield session
+
+    monkeypatch.setattr(database, "immediate_session", delayed_first_immediate_session)
+    service = ProposalService(database, settings)
+    outcome: dict[str, object] = {}
+
+    def decide() -> None:
+        try:
+            if action == "approve":
+                outcome["result"] = service.approve(proposal_id)
+            else:
+                outcome["result"] = service.accept_to_lineup(
+                    proposal_id,
+                    "Accepted with concurrent settings?",
+                )
+        except BaseException as exc:  # pragma: no cover - asserted in the parent thread
+            outcome["error"] = exc
+
+    worker = threading.Thread(target=decide)
+    worker.start()
+    assert approval_waiting.wait(timeout=5)
+    SettingsService(database, settings).update({setting_field: setting_value})
+    allow_approval.set()
+    worker.join(timeout=10)
+
+    assert not worker.is_alive()
+    assert "error" not in outcome, outcome.get("error")
+    scheduled = datetime.fromisoformat(str(outcome["result"]["scheduled_publish_at"]))  # type: ignore[index]
+    local = scheduled.astimezone(ZoneInfo(expected_zone))
+    assert (local.hour, local.minute) == (expected_hour, expected_minute)
 
 
 def test_same_instant_is_one_channel_slot_even_with_different_stored_offsets() -> None:
