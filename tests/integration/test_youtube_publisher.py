@@ -3258,6 +3258,66 @@ async def test_manual_verification_evidence_cannot_settle_a_replacement_attempt(
 
 
 @pytest.mark.asyncio
+async def test_manual_verification_still_settles_after_interrupted_submission_recovery(
+    database: Database,
+    settings: Settings,
+) -> None:
+    proposal_id = await _scheduled_proposal(database, settings)
+    authorized = _authorized_settings(settings)
+    original_adapter = _BlockingScheduleAdapter()
+    publisher = YouTubeBrowserPublisher(database, authorized, original_adapter)
+    queued = publisher.queue_attempt(proposal_id)
+    original_attempt_id = int(queued["id"])
+    original_submission = asyncio.create_task(publisher.process_queued_attempt(original_attempt_id))
+    await asyncio.wait_for(original_adapter.schedule_started.wait(), timeout=5)
+
+    adapter = _PausedVerifyAdapter()
+    adapter.verify_receipt = BrowserScheduleReceipt(
+        submitted=True,
+        verified=True,
+        external_id="Ugrecovered-current",
+        external_url="https://www.youtube.com/post/Ugrecovered-current",
+        screenshot_paths=["recovered-current.png"],
+        detail="Manual verification evidence for the interrupted current attempt.",
+    )
+    verification_publisher = YouTubeBrowserPublisher(database, authorized, adapter)
+    verification_task = asyncio.create_task(
+        verification_publisher.verify_scheduled_post(proposal_id)
+    )
+    await asyncio.wait_for(adapter.verify_started.wait(), timeout=5)
+
+    original_submission.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await original_submission
+    stale = datetime.now(UTC) - timedelta(minutes=30)
+    with database.session() as session:
+        attempt = session.get(PublishAttempt, original_attempt_id)
+        assert attempt is not None
+        attempt.submitted_at = stale
+    with database.session() as session:
+        assert publisher.recover_interrupted_attempts(session) == 1
+
+    adapter.release_verification.set()
+    verification = await verification_task
+
+    assert verification.verified is True
+    assert verification.status == "externally_scheduled"
+    assert verification.detail == adapter.verify_receipt.detail
+    with database.session() as session:
+        proposal = session.get(Proposal, proposal_id)
+        assert proposal is not None
+        assert proposal.status == "externally_scheduled"
+        assert proposal.external_post_id == "Ugrecovered-current"
+        attempt = session.get(PublishAttempt, original_attempt_id)
+        assert attempt is not None
+        assert attempt_status_of(attempt) is PublishAttemptStatus.SUBMITTED_UNVERIFIED
+        late_events = session.scalars(
+            select(AuditEvent).where(AuditEvent.event_type == "youtube_late_verification")
+        ).all()
+        assert late_events == []
+
+
+@pytest.mark.asyncio
 async def test_manual_verification_after_original_attempt_failure_is_conflicting_evidence(
     database: Database,
     settings: Settings,
