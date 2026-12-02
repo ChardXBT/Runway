@@ -28,24 +28,32 @@ function lockedVersions(packageName: string) {
     .map(([path, entry]) => ({ path, version: entry?.version ?? "0.0.0" }));
 }
 
-function versionsInRange(packageName: string, minimum: string, maximum: string) {
-  return lockedVersions(packageName).filter(
-    ({ version }) =>
-      compareVersions(version, minimum) >= 0 && compareVersions(version, maximum) <= 0,
-  );
+function versionsInRange(
+  packageName: string,
+  minimum: string,
+  maximum: string,
+  maximumInclusive: boolean,
+) {
+  return lockedVersions(packageName).filter(({ version }) => {
+    const maximumComparison = compareVersions(version, maximum);
+    return (
+      compareVersions(version, minimum) >= 0 &&
+      (maximumInclusive ? maximumComparison <= 0 : maximumComparison < 0)
+    );
+  });
 }
 
 describe("dependency audit lockfile", () => {
   it("resolves every cross-spawn copy outside the GHSA-ghv9-86vm-4v8m vulnerable range", () => {
-    expect(versionsInRange("cross-spawn", "7.0.0", "7.0.6")).toEqual([]);
+    expect(versionsInRange("cross-spawn", "7.0.0", "7.1.0", false)).toEqual([]);
   });
 
   it("resolves every minimatch copy outside the GHSA-cf2h-pxjq-68xw vulnerable range", () => {
-    expect(versionsInRange("minimatch", "7.4.0", "11.0.7")).toEqual([]);
+    expect(versionsInRange("minimatch", "7.4.0", "11.0.7", true)).toEqual([]);
   });
 
   it("resolves every ws copy outside the GHSA-37g9-w4hg-h9qr vulnerable range", () => {
-    expect(versionsInRange("ws", "8.0.0", "8.22.2")).toEqual([]);
+    expect(versionsInRange("ws", "8.0.0", "8.23.0", false)).toEqual([]);
   });
 
   it("keeps the previously vulnerable dependency chains development-only", () => {
