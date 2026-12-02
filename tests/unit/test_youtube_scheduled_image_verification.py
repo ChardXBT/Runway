@@ -127,10 +127,12 @@ def test_wrong_missing_duplicate_and_ambiguous_image_evidence_fail_closed(tmp_pa
         [FakeCard([FakeElement(True, wrong)])],
         [FakeCard([])],
         [
-            FakeCard([
-                FakeElement(True, fixture_image_bytes()),
-                FakeElement(True, fixture_image_bytes()),
-            ])
+            FakeCard(
+                [
+                    FakeElement(True, fixture_image_bytes()),
+                    FakeElement(True, fixture_image_bytes()),
+                ]
+            )
         ],
         [correct_card(), correct_card()],
         [FakeCard([FakeElement(True, b"not an image")])],
