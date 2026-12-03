@@ -227,7 +227,7 @@ def test_instagram_long_lived_exchange_error_redacts_encoded_query_token(tmp_pat
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(
             400,
-            json={"error": {"message": f"encoded echo {encoded_access}", "code": 190}},
+            json={"error": {"message": f"encoded echo {encoded_access.lower()}", "code": 190}},
         )
 
     client = httpx.Client(transport=httpx.MockTransport(handler), timeout=20.0)
@@ -238,6 +238,7 @@ def test_instagram_long_lived_exchange_error_redacts_encoded_query_token(tmp_pat
 
     assert special_access not in captured.value.detail
     assert encoded_access not in captured.value.detail
+    assert encoded_access.lower() not in captured.value.detail
 
 
 def test_youtube_refresh_error_redacts_form_refresh_token_and_client_secret(
