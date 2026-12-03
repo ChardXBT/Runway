@@ -323,6 +323,49 @@ def test_representations_until_complete_empty_batch_stops_cleanly(
     assert calls["count"] == 1
 
 
+def test_representations_until_complete_incomplete_without_failure_is_nonzero(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    _configure_data_dir(monkeypatch, tmp_path / "leased-backfill")
+
+    def leased(call: int) -> dict[str, object]:
+        return {
+            "complete": 0,
+            "expected": 1,
+            "failed": 0,
+            "batch_attempted": 0,
+            "batch_completed": 0,
+            "batch_failed": 0,
+        }
+
+    calls = _patch_backfill(monkeypatch, leased)
+    result = CliRunner().invoke(
+        app,
+        ["intelligence", "representations", "backfill", "--set-id", "1", "--until-complete"],
+    )
+    assert result.exit_code == 1
+    assert calls["count"] == 1
+
+
+@pytest.mark.parametrize("bound", [0, 101])
+def test_representations_until_complete_zero_progress_bound_is_validated(bound: int) -> None:
+    result = CliRunner().invoke(
+        app,
+        [
+            "intelligence",
+            "representations",
+            "backfill",
+            "--set-id",
+            "1",
+            "--until-complete",
+            "--max-zero-progress-batches",
+            str(bound),
+        ],
+    )
+    assert result.exit_code == 2
+
+
 @pytest.mark.parametrize("batch_size", [0, 10001])
 def test_representations_backfill_batch_size_bounds_are_rejected(batch_size: int) -> None:
     result = CliRunner().invoke(

@@ -356,7 +356,10 @@ def representation_backfill(
         elif _result_integer(result, "batch_attempted") > 0:
             zero_progress_batches += 1
     typer.echo(json.dumps(result, indent=2, default=str))
-    if _result_integer(result, "failed"):
+    incomplete_after_until_complete = until_complete and _result_integer(
+        result, "complete"
+    ) < _result_integer(result, "expected")
+    if _result_integer(result, "failed") or incomplete_after_until_complete:
         raise typer.Exit(code=1)
 
 
