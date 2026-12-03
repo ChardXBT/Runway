@@ -77,7 +77,7 @@ def test_0014_adds_lease_columns_and_enforces_one_running_sync_per_account(
     config = _config(settings)
     _seed_pre_0014_schema(settings.database_url)
 
-    command.upgrade(config, "head")
+    command.upgrade(config, "0014_job_ownership_leases")
     engine = create_engine(settings.database_url)
     inspector = inspect(engine)
     for table in JOB_TABLES:
