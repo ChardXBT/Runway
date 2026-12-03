@@ -192,16 +192,39 @@ def redact_exact_values(text: str, values: Iterable[str] | None) -> str:
             continue
         quoted = quote(value, safe="")
         form_quoted = quote_plus(value, safe="")
-        variants = {
-            value,
-            quoted,
-            form_quoted,
-            quoted.lower(),
-            form_quoted.lower(),
-        }
-        for variant in sorted(variants, key=len, reverse=True):
-            text = text.replace(variant, "[redacted]")
+        for encoded in dict.fromkeys((quoted, form_quoted)):
+            text = _replace_percent_encoded(text, encoded)
+        text = text.replace(value, "[redacted]")
     return text
+
+
+def _replace_percent_encoded(text: str, encoded: str) -> str:
+    """Replace an encoded credential regardless of percent-escape letter case.
+
+    Percent-encoding hexadecimal digits are case-insensitive, while the literal
+    credential characters around them remain case-sensitive.
+    """
+    if "%" not in encoded:
+        return text.replace(encoded, "[redacted]")
+    parts: list[str] = []
+    index = 0
+    while index < len(encoded):
+        if (
+            encoded[index] == "%"
+            and index + 2 < len(encoded)
+            and all(char in "0123456789ABCDEF" for char in encoded[index + 1 : index + 3])
+        ):
+            parts.append("%")
+            for char in encoded[index + 1 : index + 3]:
+                if char.isalpha():
+                    parts.append(f"[{char.lower()}{char.upper()}]")
+                else:
+                    parts.append(re.escape(char))
+            index += 3
+        else:
+            parts.append(re.escape(encoded[index]))
+            index += 1
+    return re.sub("".join(parts), "[redacted]", text)
 
 
 def token_sensitive_values(token: TokenSet) -> list[str]:
