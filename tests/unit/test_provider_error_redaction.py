@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 from pathlib import Path
+from urllib.parse import quote_plus
 
 import httpx
 import pytest
@@ -15,6 +16,7 @@ from runway.platforms.instagram import InstagramProvider
 from runway.platforms.mock import MockPlatformProvider
 from runway.platforms.registry import ProviderRegistry
 from runway.platforms.sync import SyncService
+from runway.platforms.youtube import YouTubeProvider
 
 FAKE_ACCESS = "fake-access-token-9f8e7d6c5b"
 FAKE_REFRESH = "fake-refresh-token-1a2b3c4d5e"
@@ -216,3 +218,69 @@ def test_sync_step_failure_records_redacted_error_in_durable_state(tmp_path: Pat
             assert FAKE_ACCESS not in account.last_error
             assert FAKE_REFRESH not in account.last_error
     database.engine.dispose()
+
+
+def test_instagram_long_lived_exchange_error_redacts_encoded_query_token(tmp_path: Path) -> None:
+    special_access = "fake+access/token%="
+    encoded_access = quote_plus(special_access, safe="")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            400,
+            json={"error": {"message": f"encoded echo {encoded_access}", "code": 190}},
+        )
+
+    client = httpx.Client(transport=httpx.MockTransport(handler), timeout=20.0)
+    provider = InstagramProvider(_settings(tmp_path), client)
+
+    with pytest.raises(ProviderError) as captured:
+        provider.exchange_long_lived(TokenSet(access_token=special_access))
+
+    assert special_access not in captured.value.detail
+    assert encoded_access not in captured.value.detail
+
+
+def test_youtube_refresh_error_redacts_form_refresh_token_and_client_secret(
+    tmp_path: Path,
+) -> None:
+    client_secret = "fake-youtube-client-secret-12345"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            400,
+            json={
+                "error": "invalid_grant",
+                "error_description": f"echo {FAKE_REFRESH} and {client_secret}",
+            },
+        )
+
+    client = httpx.Client(transport=httpx.MockTransport(handler), timeout=20.0)
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        youtube_client_id="yt-client",
+        youtube_client_secret=client_secret,
+    )
+    provider = YouTubeProvider(settings, client)
+    token = TokenSet(access_token=FAKE_ACCESS, refresh_token=FAKE_REFRESH)
+
+    with pytest.raises(ProviderError) as captured:
+        provider.refresh(token)
+
+    assert FAKE_REFRESH not in captured.value.detail
+    assert client_secret not in captured.value.detail
+
+
+def test_redacted_provider_error_does_not_cause_itself(tmp_path: Path) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            400,
+            json={"error": {"message": f"echo {FAKE_ACCESS}", "code": 100}},
+        )
+
+    client = httpx.Client(transport=httpx.MockTransport(handler), timeout=20.0)
+    provider = InstagramProvider(_settings(tmp_path), client)
+
+    with pytest.raises(ProviderError) as captured:
+        provider.fetch_identity(TokenSet(access_token=FAKE_ACCESS))
+
+    assert captured.value.__cause__ is not captured.value

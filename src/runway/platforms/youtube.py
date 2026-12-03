@@ -218,7 +218,8 @@ class YouTubeProvider(PlatformProvider):
         try:
             return self._parse_json_or_raise(response)
         except ProviderError as exc:
-            raise redact_provider_error(exc, response) from exc
+            redact_provider_error(exc, response)
+            raise
 
     def _parse_json_or_raise(self, response: httpx.Response) -> dict[str, Any]:
         if response.status_code == 401:

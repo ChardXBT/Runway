@@ -5,7 +5,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Iterable
 from datetime import UTC, date, datetime
 from typing import Any, Generic, TypeVar
-from urllib.parse import urlsplit
+from urllib.parse import quote, quote_plus, urlsplit
 
 import httpx
 from pydantic import BaseModel, field_validator
@@ -188,8 +188,15 @@ def redact_exact_values(text: str, values: Iterable[str] | None) -> str:
     if not values:
         return text
     for value in values:
-        if isinstance(value, str) and len(value) >= _MIN_EXACT_VALUE_LENGTH:
-            text = text.replace(value, "[redacted]")
+        if not isinstance(value, str) or len(value) < _MIN_EXACT_VALUE_LENGTH:
+            continue
+        variants = {
+            value,
+            quote(value, safe=""),
+            quote_plus(value, safe=""),
+        }
+        for variant in sorted(variants, key=len, reverse=True):
+            text = text.replace(variant, "[redacted]")
     return text
 
 
