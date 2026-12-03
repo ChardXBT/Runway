@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from pathlib import Path
 from urllib.parse import quote_plus
 
@@ -221,13 +222,16 @@ def test_sync_step_failure_records_redacted_error_in_durable_state(tmp_path: Pat
 
 
 def test_instagram_long_lived_exchange_error_redacts_encoded_query_token(tmp_path: Path) -> None:
-    special_access = "fake+access/token%="
+    special_access = "Fake+Access/Token%="
     encoded_access = quote_plus(special_access, safe="")
+    lower_escape_access = re.sub(
+        r"%[0-9A-F]{2}", lambda match: match.group(0).lower(), encoded_access
+    )
 
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(
             400,
-            json={"error": {"message": f"encoded echo {encoded_access.lower()}", "code": 190}},
+            json={"error": {"message": f"encoded echo {lower_escape_access}", "code": 190}},
         )
 
     client = httpx.Client(transport=httpx.MockTransport(handler), timeout=20.0)
@@ -238,7 +242,7 @@ def test_instagram_long_lived_exchange_error_redacts_encoded_query_token(tmp_pat
 
     assert special_access not in captured.value.detail
     assert encoded_access not in captured.value.detail
-    assert encoded_access.lower() not in captured.value.detail
+    assert lower_escape_access not in captured.value.detail
 
 
 def test_youtube_refresh_error_redacts_form_refresh_token_and_client_secret(
