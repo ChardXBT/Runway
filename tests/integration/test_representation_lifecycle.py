@@ -363,6 +363,47 @@ def test_concurrent_exact_representation_creation_converges(
         )
 
 
+def test_identity_integrity_error_adopts_committed_exact_record(
+    database: Database,
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with database.session() as session:
+        channel_id = get_channel(session, settings.channel_handle).id
+    provider = DeterministicTextEmbeddingProvider()
+    result = provider.embed_text("committed exact caption", purpose="caption_semantics")
+    store = RepresentationStore(database)
+    existing = store.persist(
+        channel_id=channel_id,
+        entity_type="post",
+        entity_id=4500,
+        field="caption",
+        modality="text",
+        result=result,
+        source_content_hash=content_hash("committed exact caption"),
+    )
+
+    def raise_unique_conflict(session, **kwargs):
+        raise IntegrityError(
+            "INSERT INTO representation_records",
+            {},
+            Exception("UNIQUE constraint failed: representation identity"),
+        )
+
+    monkeypatch.setattr(store, "persist_in_session", raise_unique_conflict)
+    adopted = store.persist(
+        channel_id=channel_id,
+        entity_type="post",
+        entity_id=4500,
+        field="caption",
+        modality="text",
+        result=result,
+        source_content_hash=content_hash("committed exact caption"),
+    )
+
+    assert adopted.id == existing.id
+
+
 def test_representation_producer_identity_mismatch_still_fails_closed(
     database: Database,
     settings: Settings,
