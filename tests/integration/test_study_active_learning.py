@@ -7,12 +7,14 @@ from pathlib import Path
 
 import pytest
 from sqlalchemy import event, func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from runway.capture.service import CaptureService
 from runway.config import Settings
 from runway.db.base import Database
 from runway.db.models import (
+    ActiveLearningBatch,
     BlindStudy,
     BlindStudyResponse,
     Channel,
@@ -267,6 +269,25 @@ def test_blind_export_is_deterministic_across_synthetic_channels_and_repeat_expo
             challenger_identity="secret-model-b",
             seed=42,
         )
+
+
+def _active_learning_cases(count: int) -> list[ActiveLearningCase]:
+    return [
+        ActiveLearningCase(
+            entity_type="fixture",
+            entity_id=index,
+            group_key=f"group-{index}",
+            split="development",
+            target="caption",
+            uncertainty_score=0.9,
+            disagreement_score=0.5,
+            information_gain_score=0.5,
+            diversity_cluster=f"cluster-{index}",
+            reasons=["fixture", "unicode-ü"],
+            metadata={"scene": f"unicode-ü-{index}"},
+        )
+        for index in range(1, count + 1)
+    ]
 
 
 def test_blind_export_removes_compound_and_nested_provenance_metadata(
@@ -786,3 +807,98 @@ def test_active_learning_export_overwrite_preserves_nested_unicode_content(
         "nested": {"zero": 0, "empty": []},
     }
     assert "unicode-ü" in raw
+
+
+def test_concurrent_identical_active_learning_selections_share_one_batch(
+    database: Database,
+    settings: Settings,
+) -> None:
+    CaptureService(database, settings).run_fixture()
+    service = ActiveLearningService(database, settings)
+    cases = _active_learning_cases(count=3)
+    barrier = threading.Barrier(3)
+
+    def before_flush(session: Session, flush_context: object, instances: object) -> None:
+        if any(isinstance(item, ActiveLearningBatch) for item in session.new):
+            barrier.wait(timeout=10)
+
+    event.listen(Session, "before_flush", before_flush)
+    results: list[dict[str, object]] = []
+    errors: list[Exception] = []
+
+    def worker() -> None:
+        try:
+            results.append(service.select(cases, target="caption", limit=3, seed=7))
+        except Exception as error:
+            errors.append(error)
+
+    threads = [threading.Thread(target=worker) for _ in range(2)]
+    try:
+        for thread in threads:
+            thread.start()
+        barrier.wait(timeout=10)
+        for thread in threads:
+            thread.join(timeout=20)
+    finally:
+        event.remove(Session, "before_flush", before_flush)
+
+    assert all(not thread.is_alive() for thread in threads)
+    assert errors == []
+    assert len(results) == 2
+    assert len({int(result["batch_id"]) for result in results}) == 1
+    assert len({str(result["batch_key"]) for result in results}) == 1
+    assert sorted(bool(result["created"]) for result in results) == [False, True]
+    assert {int(result["selection_count"]) for result in results} == {3}
+    with database.session() as session:
+        batches = session.scalars(select(ActiveLearningBatch)).all()
+    assert len(batches) == 1
+    assert batches[0].selection_count == 3
+
+
+def test_active_learning_integrity_fallback_does_not_hide_unrelated_errors(
+    database: Database,
+    settings: Settings,
+) -> None:
+    CaptureService(database, settings).run_fixture()
+    service = ActiveLearningService(database, settings)
+    cases = _active_learning_cases(count=1)
+
+    def before_flush(session: Session, flush_context: object, instances: object) -> None:
+        if any(isinstance(item, ActiveLearningBatch) for item in session.new):
+            raise IntegrityError(
+                "INSERT",
+                {},
+                Exception("UNIQUE constraint failed: unrelated_table.value"),
+            )
+
+    event.listen(Session, "before_flush", before_flush)
+    try:
+        with pytest.raises(IntegrityError, match="unrelated_table"):
+            service.select(cases, target="caption", limit=1, seed=7)
+    finally:
+        event.remove(Session, "before_flush", before_flush)
+
+    with database.session() as session:
+        assert session.scalar(select(func.count(ActiveLearningBatch.id))) == 0
+
+
+def test_active_learning_out_of_order_and_repeated_selection_share_one_batch(
+    database: Database,
+    settings: Settings,
+) -> None:
+    CaptureService(database, settings).run_fixture()
+    service = ActiveLearningService(database, settings)
+    cases = _active_learning_cases(count=5)
+    reordered = [cases[index] for index in (3, 0, 4, 1, 2)]
+
+    first = service.select(cases, target="caption", limit=4, seed=19)
+    repeated = service.select(reordered, target="caption", limit=4, seed=19)
+    repeated_again = service.select(cases, target="caption", limit=4, seed=19)
+
+    assert first["created"] is True
+    assert repeated["created"] is False
+    assert repeated_again["created"] is False
+    assert first["batch_id"] == repeated["batch_id"] == repeated_again["batch_id"]
+    assert first["batch_key"] == repeated["batch_key"] == repeated_again["batch_key"]
+    assert repeated["selections"] == repeated_again["selections"]
+    assert len(repeated["selections"]) == 4

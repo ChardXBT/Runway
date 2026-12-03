@@ -9542,6 +9542,67 @@
           }
         ]
       },
+      "publisher_browser_leases": {
+        "check_constraints": [],
+        "columns": [
+          {
+            "default": null,
+            "name": "acquired_at",
+            "nullable": false,
+            "primary_key": 0,
+            "type": "DATETIME"
+          },
+          {
+            "default": null,
+            "name": "attempt_id",
+            "nullable": true,
+            "primary_key": 0,
+            "type": "INTEGER"
+          },
+          {
+            "default": null,
+            "name": "expires_at_epoch",
+            "nullable": false,
+            "primary_key": 0,
+            "type": "FLOAT"
+          },
+          {
+            "default": null,
+            "name": "heartbeat_at",
+            "nullable": false,
+            "primary_key": 0,
+            "type": "DATETIME"
+          },
+          {
+            "default": null,
+            "name": "owner_token",
+            "nullable": false,
+            "primary_key": 0,
+            "type": "VARCHAR(128)"
+          },
+          {
+            "default": null,
+            "name": "publisher",
+            "nullable": false,
+            "primary_key": 1,
+            "type": "VARCHAR(80)"
+          }
+        ],
+        "foreign_keys": [
+          {
+            "columns": [
+              "attempt_id"
+            ],
+            "ondelete": null,
+            "referred_columns": [
+              "id"
+            ],
+            "referred_table": "publish_attempts"
+          }
+        ],
+        "indexes": [],
+        "unique_constraints": []
+      },
       "raw_post_records": {
         "check_constraints": [],
         "columns": [
@@ -9939,6 +10000,13 @@
             "nullable": false,
             "primary_key": 0,
             "type": "INTEGER"
+          },
+          {
+            "default": null,
+            "name": "claimed_at",
+            "nullable": true,
+            "primary_key": 0,
+            "type": "DATETIME"
           },
           {
             "default": null,
@@ -11405,7 +11473,7 @@
     }
   },
   "contract_version": "runway-schema-contract-v1",
-  "fingerprint": "99dc63257a95e41f7611c9d7ff963b4d1a487017e4de12c1dc0c32209adadcc6",
-  "migration": "0016_oauth_reconnect_binding",
-  "table_count": 67
+  "fingerprint": "18979cc833389a25dddf9852a76cc4a73a758146168f43f3ddcf3fc8583af7d8",
+  "migration": "0018_oauth_reconnect_binding",
+  "table_count": 68
 }

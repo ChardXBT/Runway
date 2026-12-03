@@ -1,7 +1,7 @@
 """Bind reconnect OAuth state to the intended connected account.
 
-Revision ID: 0016_oauth_reconnect_binding
-Revises: 0015_lineup_slot_claims
+Revision ID: 0018_oauth_reconnect_binding
+Revises: 0017_publisher_browser_lease
 """
 
 from __future__ import annotations
@@ -10,8 +10,8 @@ import sqlalchemy as sa
 
 from alembic import op
 
-revision = "0016_oauth_reconnect_binding"
-down_revision = "0015_lineup_slot_claims"
+revision = "0018_oauth_reconnect_binding"
+down_revision = "0017_publisher_browser_lease"
 branch_labels = None
 depends_on = None
 
