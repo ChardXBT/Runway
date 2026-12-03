@@ -190,10 +190,14 @@ def redact_exact_values(text: str, values: Iterable[str] | None) -> str:
     for value in values:
         if not isinstance(value, str) or len(value) < _MIN_EXACT_VALUE_LENGTH:
             continue
+        quoted = quote(value, safe="")
+        form_quoted = quote_plus(value, safe="")
         variants = {
             value,
-            quote(value, safe=""),
-            quote_plus(value, safe=""),
+            quoted,
+            form_quoted,
+            quoted.lower(),
+            form_quoted.lower(),
         }
         for variant in sorted(variants, key=len, reverse=True):
             text = text.replace(variant, "[redacted]")
