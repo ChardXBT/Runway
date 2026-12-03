@@ -326,6 +326,27 @@ class Proposal(Base, TimestampMixin):
     scheduled_verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
+class LineupSlotClaim(Base, TimestampMixin):
+    """Database-backed one-post-per-channel-day Lineup claim.
+
+    The unique (channel_id, slot_date) key is the cross-process enforcement
+    boundary. `slot_date` is always the date in the channel's configured
+    timezone, not the date in whatever offset the timestamp was stored with.
+    """
+
+    __tablename__ = "lineup_slot_claims"
+    __table_args__ = (
+        UniqueConstraint("channel_id", "slot_date", name="uq_lineup_slot_channel_date"),
+        UniqueConstraint("proposal_id", name="uq_lineup_slot_proposal"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    channel_id: Mapped[int] = mapped_column(ForeignKey("channels.id"))
+    proposal_id: Mapped[int] = mapped_column(ForeignKey("proposals.id"))
+    slot_date: Mapped[date] = mapped_column(Date)
+    scheduled_publish_at: Mapped[str] = mapped_column(String(40))
+
+
 class ProposalEvent(Base):
     __tablename__ = "proposal_events"
 
@@ -399,6 +420,17 @@ class PublishAttempt(Base):
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     submitted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class PublisherBrowserLease(Base):
+    __tablename__ = "publisher_browser_leases"
+
+    publisher: Mapped[str] = mapped_column(String(80), primary_key=True)
+    owner_token: Mapped[str] = mapped_column(String(128))
+    attempt_id: Mapped[int | None] = mapped_column(ForeignKey("publish_attempts.id"))
+    acquired_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    heartbeat_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    expires_at_epoch: Mapped[float] = mapped_column(Float)
 
 
 class ModelRun(Base):
@@ -573,6 +605,7 @@ class RepresentationSetItem(Base):
         ForeignKey("representation_records.id"), index=True
     )
     attempts: Mapped[int] = mapped_column(Integer, default=0)
+    claimed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     error_summary: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
