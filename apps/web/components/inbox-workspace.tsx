@@ -523,7 +523,7 @@ function CommentDetail({
           tone: "warning",
           message: `Runway could not confirm the reply. Check on ${platformName} before retrying.`,
         });
-        if (comment.status !== "answered") {
+        if (comment.status !== "answered" && !comment.has_owner_reply) {
           onDetailChange({
             ...detail,
             comment: {
