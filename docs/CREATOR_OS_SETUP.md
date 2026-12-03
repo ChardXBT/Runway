@@ -136,6 +136,29 @@ Open **Accounts**. Each platform shows one of:
 The capability list under each account states what Runway can actually do for that account and
 why something is unavailable.
 
+### Connecting an alternate account
+
+Runway keys a connected row by platform plus the platform's own external account id, so two
+YouTube channels, Instagram professional accounts or TikTok users can coexist. Use a fresh
+platform session for each consent flow:
+
+1. Sign out of the platform in the browser, or use a separate browser profile/private window for
+   the alternate account. Otherwise the consent page may silently reuse the first account.
+2. Choose **Connect** for a new account. Do not use **Reconnect** for a different account:
+   reconnect is bound to the original row, and a mismatched identity returns `wrong_account`
+   without replacing either token.
+3. After the redirect, verify the handle/display name on **Accounts** before syncing or drafting.
+   If the wrong identity appears, disconnect that row and repeat the consent flow in the correct
+   browser session.
+4. Keep mock-mode fictional accounts clearly separated from live accounts; disconnect demo rows
+   before release acceptance if you do not want them shown.
+
+Tailscale note: TikTok still requires an HTTPS tunnel that rewrites the Host header to
+`127.0.0.1:8000`. The loopback Host guard is a security boundary and must not be relaxed. The
+committed setup does not yet prove a Host-rewrite configuration for Tailscale Funnel, so use one
+of the documented rewriting tunnels unless Eric verifies a Tailscale-specific configuration in a
+fixture first.
+
 ## 5. Sync
 
 Sync is manual by default. Click **Sync now** on an account, or run:
@@ -197,6 +220,7 @@ Community posts continue to use the Lineup calendar.
 | Returned to Accounts with `?error=invalid_state` | The state expired (10 minutes) or was reused | Click Connect again. |
 | `?error=denied` | You cancelled the consent page | Nothing stored; retry when ready. |
 | Account flips to *Needs re-authorization* | Token revoked/expired and could not be refreshed | *Reconnect*. |
+| Returned to Accounts with `?error=wrong_account` | Reconnect consent returned a different platform identity | Retry in the original account's browser session; use *Connect* instead for a different account. |
 | Sync run *partial* with `PermissionMissing` on a step | A scope was not granted | Reconnect and grant the permission, or ignore the step. |
 | Sync run *partial* with `RateLimited` | Quota or rate limit hit | Wait; YouTube quota resets at midnight Pacific. |
 | TikTok connect never returns | Tunnel not rewriting Host, so the API answered 421 | Add the host-header rewrite flag to the tunnel. |

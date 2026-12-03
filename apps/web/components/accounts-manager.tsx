@@ -33,6 +33,8 @@ const ERROR_COPY: Record<string, string> = {
   exchange_failed: "Runway could not finish the token exchange. Check the client credentials and try again.",
   token_storage_failed:
     "Runway could not store the authorization token. Nothing was connected; try again.",
+  wrong_account:
+    "The provider returned a different account than the one being reconnected. Nothing was changed; use Connect for a different account.",
   missing_code: "The provider did not return an authorization code. Try connecting again.",
   unknown_platform: "The callback referenced an unknown platform.",
   provider_error: "The platform returned an error during sign-in. Try again.",
