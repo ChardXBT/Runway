@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select
@@ -147,3 +148,50 @@ def test_inbox_reply_error_response_never_echoes_tokens(
         if action.error:
             assert FAKE_ACCESS not in action.error
             assert FAKE_REFRESH not in action.error
+
+
+def test_oauth_callback_warning_log_never_echoes_exact_access_token(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        platform_provider="live",
+        instagram_app_id="ig-app",
+        instagram_app_secret="ig-secret",
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/oauth/access_token":
+            return httpx.Response(200, json={"access_token": FAKE_ACCESS, "user_id": 1})
+        return httpx.Response(
+            400,
+            json={"error": {"message": f"exchange echo {FAKE_ACCESS}", "code": 190}},
+        )
+
+    echoing = InstagramProvider(
+        settings, httpx.Client(transport=httpx.MockTransport(handler), timeout=20.0)
+    )
+    original = ProviderRegistry.provider
+
+    def patched(self: ProviderRegistry, platform: Platform):
+        if platform is Platform.instagram:
+            return echoing
+        return original(self, platform)
+
+    monkeypatch.setattr(ProviderRegistry, "provider", patched)
+
+    with TestClient(create_app(settings), base_url="http://127.0.0.1:8000") as client:
+        connect = client.post("/api/platforms/instagram/connect")
+        assert connect.status_code == 200
+        state = connect.json()["state"]
+        response = client.get(
+            "/api/platforms/instagram/oauth/callback",
+            params={"code": "fake-oauth-code", "state": state},
+            follow_redirects=False,
+        )
+
+    captured = capsys.readouterr()
+    rendered = captured.out + captured.err
+    assert response.status_code == 303
+    assert FAKE_ACCESS not in rendered
+    assert "exchange echo" in rendered
