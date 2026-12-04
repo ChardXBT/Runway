@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import json
 import os
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
 
+from runway.intelligence import atomic_export
 from runway.intelligence.atomic_export import write_text_atomically
 
 
@@ -146,6 +148,92 @@ def test_export_huge_unicode_content_is_complete(tmp_path: Path) -> None:
 
     assert output.read_text(encoding="utf-8") == content
     assert len(output.read_bytes()) > 1024 * 1024
+    temporary_leftovers = [path for path in tmp_path.iterdir() if path != output and path.is_file()]
+    assert temporary_leftovers == []
+
+
+def test_export_fsyncs_temporary_file_before_replace(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    output = tmp_path / "review.json"
+    events: list[str] = []
+    fsynced_files: list[tuple[int, int]] = []
+    real_fsync = os.fsync
+    real_replace = os.replace
+
+    def tracking_fsync(descriptor: int) -> None:
+        file_stat = os.fstat(descriptor)
+        fsynced_files.append((file_stat.st_dev, file_stat.st_ino))
+        events.append("fsync")
+        real_fsync(descriptor)
+
+    def tracking_replace(source: object, destination: object) -> None:
+        events.append("replace")
+        source_stat = os.stat(source)
+        assert (source_stat.st_dev, source_stat.st_ino) in fsynced_files
+        real_replace(source, destination)
+
+    monkeypatch.setattr(os, "fsync", tracking_fsync)
+    monkeypatch.setattr(os, "replace", tracking_replace)
+
+    write_text_atomically(output, '{"complete": true}\n', temporary_prefix="reviewer-export-")
+
+    assert events == ["fsync", "replace"]
+    assert output.read_text(encoding="utf-8") == '{"complete": true}\n'
+
+
+def test_export_replace_retries_transient_permission_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    output = tmp_path / "review.json"
+    output.write_text("previous complete export\n", encoding="utf-8")
+    real_replace = os.replace
+    attempts = 0
+    backoff_delays: list[float] = []
+
+    def locked_replace(source: object, destination: object) -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts <= 2:
+            raise PermissionError("simulated transient reader lock")
+        real_replace(source, destination)
+
+    monkeypatch.setattr(os, "replace", locked_replace)
+    monkeypatch.setattr(time, "sleep", backoff_delays.append)
+
+    write_text_atomically(output, '{"attempt": 2}\n', temporary_prefix="reviewer-export-")
+
+    assert attempts == 3
+    assert len(backoff_delays) == 2
+    assert all(delay > 0 for delay in backoff_delays)
+    assert output.read_text(encoding="utf-8") == '{"attempt": 2}\n'
+    temporary_leftovers = [path for path in tmp_path.iterdir() if path != output and path.is_file()]
+    assert temporary_leftovers == []
+
+
+def test_export_replace_permission_error_exhausts_retries_and_cleans_up(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    output = tmp_path / "review.json"
+    output.write_text("previous complete export\n", encoding="utf-8")
+    attempts = 0
+
+    def locked_replace(source: object, destination: object) -> None:
+        nonlocal attempts
+        attempts += 1
+        raise PermissionError("simulated persistent reader lock")
+
+    monkeypatch.setattr(os, "replace", locked_replace)
+    monkeypatch.setattr(time, "sleep", lambda _seconds: None)
+
+    with pytest.raises(PermissionError, match="simulated persistent reader lock"):
+        write_text_atomically(output, '{"attempt": 2}\n', temporary_prefix="reviewer-export-")
+
+    assert attempts == atomic_export._REPLACE_ATTEMPTS
+    assert output.read_text(encoding="utf-8") == "previous complete export\n"
     temporary_leftovers = [path for path in tmp_path.iterdir() if path != output and path.is_file()]
     assert temporary_leftovers == []
 

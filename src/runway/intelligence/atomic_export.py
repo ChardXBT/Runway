@@ -2,7 +2,11 @@ from __future__ import annotations
 
 import os
 import tempfile
+import time
 from pathlib import Path
+
+_REPLACE_ATTEMPTS = 5
+_REPLACE_BACKOFF_SECONDS = 0.05
 
 
 def write_text_atomically(destination: Path, content: str, *, temporary_prefix: str) -> None:
@@ -22,7 +26,26 @@ def write_text_atomically(destination: Path, content: str, *, temporary_prefix: 
             raise
         with handle:
             handle.write(content)
-        os.replace(temporary, destination)
+            handle.flush()
+            os.fsync(handle.fileno())
+        _replace_with_retry(temporary, destination)
     except BaseException:
         temporary.unlink(missing_ok=True)
         raise
+
+
+def _replace_with_retry(source: Path, destination: Path) -> None:
+    """Rename over the target, retrying transient ``PermissionError`` reader locks.
+
+    On Windows ``os.replace`` can fail with ``PermissionError`` while another
+    process still holds the destination open for reading; a short backoff lets
+    the reader finish before the final attempt raises.
+    """
+    for attempt in range(_REPLACE_ATTEMPTS):
+        try:
+            os.replace(source, destination)
+            return
+        except PermissionError:
+            if attempt + 1 == _REPLACE_ATTEMPTS:
+                raise
+            time.sleep(_REPLACE_BACKOFF_SECONDS * (attempt + 1))

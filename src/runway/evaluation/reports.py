@@ -4,12 +4,14 @@ import json
 from pathlib import Path
 from typing import Any
 
+from runway.intelligence.atomic_export import write_text_atomically
+
 
 def write_json(path: Path, payload: object) -> Path:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
+    write_text_atomically(
+        path,
         json.dumps(payload, indent=2, sort_keys=True, default=str) + "\n",
-        encoding="utf-8",
+        temporary_prefix="runway-report-",
     )
     return path
 
@@ -31,6 +33,9 @@ def write_markdown(path: Path, title: str, payload: dict[str, Any]) -> Path:
             )
         else:
             lines.extend([f"- **{label}:** {value}", ""])
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
+    write_text_atomically(
+        path,
+        "\n".join(lines).rstrip() + "\n",
+        temporary_prefix="runway-report-",
+    )
     return path
