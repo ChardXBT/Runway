@@ -70,7 +70,20 @@ async def test_mock_image_generation_preserves_lineage_and_reenters_candidates(
             )
         )
         agent_run = session.get(IntelligenceAgentRun, generation.agent_run_id)
+        preview = session.get(MediaAsset, candidate.preview_asset_id)
+        original = session.get(MediaAsset, candidate.media_asset_id)
     assert result["paid_usage"] is False
+    assert preview is not None
+    assert original is not None
+    assert preview.kind == "preview"
+    assert preview.local_path.endswith("-generated-square.jpg")
+    assert preview.width == 640
+    assert preview.height == 640
+    assert preview.original_url == original.original_url
+    assert preview.source_page_url is None
+    assert preview.source_domain == "runway.local"
+    assert preview.rights_status == "creator_owned"
+    assert (settings.resolved_data_dir / preview.local_path).exists()
     assert generation.status == "completed"
     assert generation.provider == "mock"
     assert agent_run is not None

@@ -11,7 +11,7 @@ from runway.capture.service import CaptureService
 from runway.config import Settings
 from runway.db.base import Database
 from runway.db.job_leases import finish_owned_run, lease_claim_fields, new_owner_token
-from runway.db.models import SearchRun
+from runway.db.models import CandidateImage, MediaAsset, SearchRun
 from runway.db.repositories import get_channel
 from runway.discovery.providers import (
     BrowserSearchProvider,
@@ -45,6 +45,20 @@ async def test_offline_discovery_preserves_provenance_scores_and_captions(
     assert top["source_page_url"].startswith("https://fixture.local/")
     assert top["direct_image_url"].startswith("fixture://candidate-")
     assert top["preview_url"]
+    with database.session() as session:
+        candidate_row = session.get(CandidateImage, int(top["id"]))
+        assert candidate_row is not None
+        preview = session.get(MediaAsset, candidate_row.preview_asset_id)
+        assert preview is not None
+        assert preview.kind == "preview"
+        assert preview.local_path.endswith("-square.jpg")
+        assert preview.width == 640
+        assert preview.height == 640
+        assert preview.original_url == candidate_row.direct_image_url
+        assert preview.source_page_url == candidate_row.source_page_url
+        assert preview.source_domain == candidate_row.source_domain
+        assert preview.rights_status == candidate_row.rights_status
+        assert (settings.resolved_data_dir / preview.local_path).exists()
     assert set(top["scores"]) >= {
         "quality_score",
         "style_score",
