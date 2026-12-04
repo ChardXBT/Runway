@@ -54,7 +54,10 @@ class CandidateExposureService:
         if not session_key.strip():
             raise ValueError("candidate exposure session key is required")
         pool_ids = list(dict.fromkeys(candidate_ids))
-        selected_order = {candidate_id: rank for rank, candidate_id in enumerate(selected_ids, 1)}
+        selected_list = list(selected_ids)
+        if len(selected_list) != len(set(selected_list)):
+            raise ValueError("duplicate selected candidates are not allowed")
+        selected_order = {candidate_id: rank for rank, candidate_id in enumerate(selected_list, 1)}
         if not set(selected_order).issubset(pool_ids):
             raise ValueError("selected candidates must belong to the eligible pool")
         probabilities = display_probabilities or {}
@@ -182,7 +185,11 @@ class CandidateExposureService:
             )
             if proposal is None:
                 raise LookupError(f"proposal {proposal_id} was not found")
-            target_candidate_id = candidate_image_id or proposal.candidate_image_id
+            target_candidate_id = (
+                candidate_image_id
+                if candidate_image_id is not None
+                else proposal.candidate_image_id
+            )
             candidate = session.scalar(
                 select(CandidateImage)
                 .join(SearchRun, SearchRun.id == CandidateImage.search_run_id)
