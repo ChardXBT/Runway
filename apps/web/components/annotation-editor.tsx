@@ -9,6 +9,11 @@ import {
   readApiJson,
 } from "@/lib/client-api";
 import { isRecord } from "@/lib/guards";
+import {
+  localJobHasUncertainOutcome,
+  localJobIsPending,
+  type LocalJobView,
+} from "@/lib/local-job";
 
 type Annotation = {
   effective: {
@@ -28,6 +33,9 @@ type AnnotationFields = {
   composition: string;
   tone: string;
 };
+
+type AnnotationJobOperation = "load" | "save" | "check";
+type AnnotationJobView = LocalJobView<AnnotationJobOperation, Annotation>;
 
 function isAnnotation(value: unknown): value is Annotation {
   if (!isRecord(value) || !isRecord(value.effective)) return false;
@@ -66,13 +74,21 @@ function annotationMatchesFields(
 }
 
 export function AnnotationEditor({ postId }: { postId: number }) {
-  const [annotation, setAnnotation] = useState<Annotation | null>(null);
-  const [status, setStatus] = useState("Loading annotation…");
-  const [statusIsError, setStatusIsError] = useState(false);
-  const [saving, setSaving] = useState(false);
-  const [uncertain, setUncertain] = useState(false);
+  const [job, setJob] = useState<AnnotationJobView>({
+    kind: "pending",
+    operation: "load",
+    message: "Loading annotation…",
+    value: null,
+    uncertainOutcome: false,
+  });
   const actionLock = useRef(false);
   const lastAttempt = useRef<AnnotationFields | null>(null);
+  const saving =
+    localJobIsPending(job, "save") || localJobIsPending(job, "check");
+  const uncertain = localJobHasUncertainOutcome(job);
+  const statusIsError = job.kind === "error";
+  const status = job.message;
+  const annotation = job.value;
 
   useEffect(() => {
     const controller = new AbortController();
@@ -87,18 +103,25 @@ export function AnnotationEditor({ postId }: { postId: number }) {
           malformedMessage:
             "The annotation response was unreadable. Reload before editing this record.",
         });
-        setAnnotation(value);
-        setStatus("");
-        setStatusIsError(false);
+        setJob({
+          kind: "success",
+          operation: "load",
+          message: "",
+          value,
+        });
       } catch (error) {
         if (controller.signal.aborted) return;
-        setStatus(
-          actionError(
-            error,
-            "Run historical analysis to create this annotation.",
-          ),
+        const message = actionError(
+          error,
+          "Run historical analysis to create this annotation.",
         );
-        setStatusIsError(true);
+        setJob((current) => ({
+          kind: "error",
+          operation: "load",
+          message,
+          value: current.value,
+          uncertainOutcome: localJobHasUncertainOutcome(current),
+        }));
       }
     }
     void load();
@@ -121,10 +144,13 @@ export function AnnotationEditor({ postId }: { postId: number }) {
     };
     lastAttempt.current = fields;
     actionLock.current = true;
-    setSaving(true);
-    setUncertain(false);
-    setStatus("Saving…");
-    setStatusIsError(false);
+    setJob((current) => ({
+      kind: "pending",
+      operation: "save",
+      message: "Saving…",
+      value: current.value,
+      uncertainOutcome: false,
+    }));
     try {
       const response = await fetch(`${API_URL}/api/annotations/${postId}`, {
         method: "PATCH",
@@ -134,37 +160,46 @@ export function AnnotationEditor({ postId }: { postId: number }) {
           review_note: "Reviewed in the local catalogue annotation editor.",
         }),
       });
-      setAnnotation(
-        await readApiJson(response, {
-          validate: isAnnotation,
-          failureMessage: "Correction could not be saved.",
-        }),
-      );
-      setStatus(
-        "Review saved. Any correction overlays preserve the original model output.",
-      );
+      const saved = await readApiJson(response, {
+        validate: isAnnotation,
+        failureMessage: "Correction could not be saved.",
+      });
+      setJob({
+        kind: "success",
+        operation: "save",
+        message:
+          "Review saved. Any correction overlays preserve the original model output.",
+        value: saved,
+      });
     } catch (error) {
-      setUncertain(hasUncertainOutcome(error));
-      setStatus(
-        actionError(
-          error,
-          "Correction could not be saved. Your entries are preserved.",
-          "The save response could not be verified. Your entries are preserved; reload before trying again.",
-        ),
+      const uncertainOutcome = hasUncertainOutcome(error);
+      const message = actionError(
+        error,
+        "Correction could not be saved. Your entries are preserved.",
+        "The save response could not be verified. Your entries are preserved; reload before trying again.",
       );
-      setStatusIsError(true);
+      setJob((current) => ({
+        kind: "error",
+        operation: "save",
+        message,
+        value: current.value,
+        uncertainOutcome,
+      }));
     } finally {
       actionLock.current = false;
-      setSaving(false);
     }
   }
 
   async function reconcile() {
     if (actionLock.current || !lastAttempt.current) return;
     actionLock.current = true;
-    setSaving(true);
-    setStatus("Checking the saved annotation…");
-    setStatusIsError(false);
+    setJob((current) => ({
+      kind: "pending",
+      operation: "check",
+      message: "Checking the saved annotation…",
+      value: current.value,
+      uncertainOutcome: localJobHasUncertainOutcome(current),
+    }));
     try {
       const response = await fetch(`${API_URL}/api/annotations/${postId}`, {
         cache: "no-store",
@@ -175,28 +210,37 @@ export function AnnotationEditor({ postId }: { postId: number }) {
         malformedMessage:
           "The saved annotation response was unreadable. Your entries are still preserved.",
       });
-      setAnnotation(saved);
-      setUncertain(false);
       if (annotationMatchesFields(saved, lastAttempt.current)) {
-        setStatus("Save verified. The reviewed annotation is stored.");
-        setStatusIsError(false);
+        setJob({
+          kind: "success",
+          operation: "check",
+          message: "Save verified. The reviewed annotation is stored.",
+          value: saved,
+        });
       } else {
-        setStatus(
-          "The save did not take effect. Your unsaved entries are still here; review them and try again.",
-        );
-        setStatusIsError(true);
+        setJob({
+          kind: "error",
+          operation: "check",
+          message:
+            "The save did not take effect. Your unsaved entries are still here; review them and try again.",
+          value: saved,
+          uncertainOutcome: false,
+        });
       }
     } catch (error) {
-      setStatus(
-        actionError(
-          error,
-          "The saved annotation could not be checked. Your entries are still preserved.",
-        ),
+      const message = actionError(
+        error,
+        "The saved annotation could not be checked. Your entries are still preserved.",
       );
-      setStatusIsError(true);
+      setJob((current) => ({
+        kind: "error",
+        operation: "check",
+        message,
+        value: current.value,
+        uncertainOutcome: localJobHasUncertainOutcome(current),
+      }));
     } finally {
       actionLock.current = false;
-      setSaving(false);
     }
   }
 
