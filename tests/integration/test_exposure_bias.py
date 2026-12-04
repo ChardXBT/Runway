@@ -141,7 +141,7 @@ def _seed_graph(
                 search_run_id=search_run.id,
                 media_asset_id=media.id,
                 preview_asset_id=None,
-                search_query=f"fixture query {index} 😀",
+                search_query=f"fixture query {index} Ω",
                 result_rank=index,
                 source_page_url=f"https://fixture.invalid/page-{index}",
                 direct_image_url=f"https://fixture.invalid/image-{index}.png",
@@ -245,16 +245,16 @@ def test_record_selection_pool_records_selected_and_withheld_exposures(
     fixture = _seed_graph(database, settings)
     first, second, third = fixture.candidate_ids
     first_detail = {
-        "selection_reason": "  strongest Unicode fit λ 😀  ",
+        "selection_reason": "  strongest Unicode fit λ Ω  ",
         "extra": {"nested": True},
     }
-    third_detail = {"suppression_reasons": ["franchise repeat 😀", "", 7]}
+    third_detail = {"suppression_reasons": ["franchise repeat Ω", "", 7]}
 
     result = service.record_selection_pool(
         channel_id=fixture.channel_id,
         candidate_ids=[first, second, first, third],
         selected_ids=[second, first],
-        session_key="generation:unicode-π-😀",
+        session_key="generation:unicode-π-Ω",
         diagnostics={
             "candidate_diagnostics": {
                 str(first): first_detail,
@@ -279,7 +279,7 @@ def test_record_selection_pool_records_selected_and_withheld_exposures(
 
     first_row = rows[first]
     assert first_row.event_type == "eligible_selected"
-    assert first_row.session_key == "generation:unicode-π-😀"
+    assert first_row.session_key == "generation:unicode-π-Ω"
     assert first_row.cluster_key == "cluster-π"
     assert first_row.pre_display_score == pytest.approx(0.99)
     assert first_row.final_display_probability == 1.0
@@ -287,7 +287,7 @@ def test_record_selection_pool_records_selected_and_withheld_exposures(
     assert first_row.exploration_policy == "policy-π"
     assert first_row.randomized is False
     assert first_row.eligible_pool_size == 3
-    assert first_row.selected_reason == "strongest Unicode fit λ 😀"
+    assert first_row.selected_reason == "strongest Unicode fit λ Ω"
     assert first_row.withheld_reason is None
     assert json.loads(first_row.representation_sets_json) == resolver.snapshot_value
 
@@ -301,14 +301,14 @@ def test_record_selection_pool_records_selected_and_withheld_exposures(
     assert third_row.final_display_probability == 0.0
     assert third_row.display_position is None
     assert third_row.selected_reason is None
-    assert third_row.withheld_reason == "franchise repeat 😀, 7"
+    assert third_row.withheld_reason == "franchise repeat Ω, 7"
 
     with database.session() as session:
         candidate = session.get(CandidateImage, first)
         assert candidate is not None
         metadata = json.loads(candidate.exploration_metadata_json)
     assert metadata["version"] == "candidate-exposure-v1"
-    assert metadata["session_key"] == "generation:unicode-π-😀"
+    assert metadata["session_key"] == "generation:unicode-π-Ω"
     assert metadata["event_type"] == "eligible_selected"
     assert metadata["display_position"] == 2
     assert metadata["selection_diagnostics"] == first_detail
@@ -318,7 +318,7 @@ def test_record_selection_pool_records_selected_and_withheld_exposures(
     assert len(audits) == 1
     details = json.loads(audits[0].details_json)
     assert details == {
-        "session_key": "generation:unicode-π-😀",
+        "session_key": "generation:unicode-π-Ω",
         "eligible_pool_size": 3,
         "selected_ids": [second, first],
         "created": 3,
@@ -619,7 +619,7 @@ def test_record_proposal_event_records_default_review_session(
         service.record_proposal_event(
             fixture.proposal_id,
             event_type="shown",
-            reason="creator saw λ 😀",
+            reason="creator saw λ Ω",
         )
         is True
     )
@@ -640,7 +640,7 @@ def test_record_proposal_event_records_default_review_session(
     assert row.exploration_policy == "review_event"
     assert row.randomized is False
     assert row.eligible_pool_size == 1
-    assert row.selected_reason == "creator saw λ 😀"
+    assert row.selected_reason == "creator saw λ Ω"
     assert row.withheld_reason is None
     assert json.loads(row.representation_sets_json) == resolver.snapshot_value
     assert resolver.calls == [fixture.channel_id]
