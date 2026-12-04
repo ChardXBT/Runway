@@ -4,6 +4,7 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -314,5 +315,53 @@ describe("InboxWorkspace", () => {
       ).toBeInTheDocument(),
     );
     expect(screen.queryByText("Reply posted and verified.")).toBeNull();
+    const detail = screen.getByLabelText("Comment detail");
+    expect(within(detail).getByText("Needs verification")).toBeInTheDocument();
+  });
+
+  it("preserves sync-observed owner reply state for an unverified reply", async () => {
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse(
+        makeDetail({
+          comment: { ...comment, has_owner_reply: true },
+          reply_capability: {
+            ready: true,
+            state: "implemented",
+            detail: "Replies post through the YouTube API.",
+            handoff_url: "https://www.youtube.com/comments",
+          },
+          draft: "Thanks!",
+        }),
+      ),
+    );
+    render(
+      <InboxWorkspace
+        accounts={[account]}
+        list={list}
+        filters={filters}
+        selectedId={42}
+      />,
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "Send reply" }));
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({
+        id: 3,
+        state: "uncertain",
+        verified: false,
+        external_result_id: null,
+        detail: "timeout",
+      }),
+    );
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Confirm send to YouTube" }),
+    );
+    await waitFor(() =>
+      expect(
+        screen.getByText(/could not confirm the reply/i),
+      ).toBeInTheDocument(),
+    );
+    const detail = screen.getByLabelText("Comment detail");
+    expect(within(detail).queryByText("Needs verification")).toBeNull();
+    expect(within(detail).getByText("New")).toBeInTheDocument();
   });
 });

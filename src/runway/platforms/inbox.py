@@ -37,9 +37,9 @@ from runway.platforms.registry import ProviderRegistry
 
 logger = logging.getLogger(__name__)
 
-CommentStatus = Literal["new", "read", "answered", "escalated", "ignored"]
-COMMENT_STATUSES = ("new", "read", "answered", "escalated", "ignored")
-UNANSWERED_STATUSES = ("new", "read", "escalated")
+CommentStatus = Literal["new", "read", "answered", "escalated", "ignored", "needs_verification"]
+COMMENT_STATUSES = ("new", "read", "answered", "escalated", "ignored", "needs_verification")
+UNANSWERED_STATUSES = ("new", "read", "escalated", "needs_verification")
 
 
 def unanswered_clause() -> ColumnElement[bool]:
@@ -77,6 +77,16 @@ def comment_view(comment: CommentRecord, draft_text: str | None = None) -> dict[
         "permalink": comment.permalink,
         "draft": draft_text,
     }
+
+
+def mark_unverified_reply_attention(comment: CommentRecord) -> None:
+    # An operator decision or a sync-observed owner reply may already have
+    # verified the thread while the provider call was in flight. An uncertain
+    # completion must never reopen or erase that newer evidence.
+    if comment.status == "answered" or comment.has_owner_reply:
+        return
+    comment.status = "needs_verification"
+    comment.has_owner_reply = False
 
 
 class InboxService:
@@ -369,6 +379,10 @@ class InboxService:
                 record.state = "uncertain" if uncertain else "failed"
                 record.error = safe_error_summary(exc)
                 record.completed_at = utcnow()
+                if uncertain:
+                    uncertain_comment = session.get(CommentRecord, comment_id)
+                    if uncertain_comment is not None:
+                        mark_unverified_reply_attention(uncertain_comment)
             if uncertain:
                 logger.warning(
                     "comment reply action %s outcome unknown: %s",
@@ -394,8 +408,11 @@ class InboxService:
                 action.verified_at = utcnow()
             comment = session.get(CommentRecord, comment_id)
             if comment is not None:
-                comment.status = "answered"
-                comment.has_owner_reply = True
+                if result.verified:
+                    comment.status = "answered"
+                    comment.has_owner_reply = True
+                else:
+                    mark_unverified_reply_attention(comment)
             return {
                 "id": action.id,
                 "account_id": account_id,
