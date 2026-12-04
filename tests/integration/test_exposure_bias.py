@@ -966,6 +966,6 @@ def test_report_counts_events_clusters_and_isolates_channels(
     events = report["events"]
     assert isinstance(events, dict)
     assert list(events) == sorted(events)
-    assert report["largest_cluster_share"] == pytest.approx(0.5)
-    assert report["cluster_count"] == 3
+    assert report["largest_cluster_share"] == pytest.approx(0.4)
+    assert report["cluster_count"] == 4
     assert report["propensity_ready"] is True

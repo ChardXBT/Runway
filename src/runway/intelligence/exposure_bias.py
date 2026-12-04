@@ -282,7 +282,8 @@ class CandidateExposureService:
         shown_clusters = Counter(
             row.cluster_key or "unclustered"
             for row in rows
-            if row.event_type in {"shown", "skipped", "replaced", "rejected", "accepted"}
+            if row.event_type
+            in {"shown", "skipped", "replaced", "rejected", "accepted", "fewer_like_this"}
         )
         shown_total = sum(shown_clusters.values())
         return {
