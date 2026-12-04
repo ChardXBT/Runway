@@ -5,6 +5,8 @@ import Link from "next/link";
 import {
   DragEvent,
   KeyboardEvent,
+  memo,
+  useCallback,
   useEffect,
   useMemo,
   useRef,
@@ -25,6 +27,13 @@ import {
   shiftIsoDate,
   zonedScheduleIso,
 } from "@/lib/datetime";
+import {
+  indexProposalsByLocalDate,
+  proposalSlot,
+  proposalSlotMs,
+  sortProposalsBySlot,
+  sortProposalsBySlotDescending,
+} from "@/lib/lineup";
 import {
   conflictingLineupDates,
   isLineupSchedule,
@@ -55,10 +64,6 @@ const dayFormatter = new Intl.DateTimeFormat("en-US", {
   day: "numeric",
   timeZone: "UTC",
 });
-
-function proposalSlot(proposal: Proposal) {
-  return proposal.scheduled_publish_at ?? proposal.planned_publish_at;
-}
 
 function isoDate(date: Date) {
   return [
@@ -117,6 +122,63 @@ function statusTone(status: string) {
   }
   return "neutral";
 }
+
+type LineupPostButtonProps = {
+  proposal: Proposal;
+  selected: boolean;
+  timeLabel: string;
+  statusText: string;
+  tone: string;
+  withImage: boolean;
+  onSelect: (proposal: Proposal) => void;
+};
+
+const LineupPostButton = memo(function LineupPostButton({
+  proposal,
+  selected,
+  timeLabel,
+  statusText,
+  tone,
+  withImage,
+  onSelect,
+}: LineupPostButtonProps) {
+  const className = [selected ? "selected" : "", `status-tone-${tone}`]
+    .filter(Boolean)
+    .join(" ");
+  if (withImage) {
+    return (
+      <button
+        type="button"
+        className={className}
+        onClick={() => onSelect(proposal)}
+      >
+        {proposal.candidate?.preview_url && (
+          <img
+            src={`${API_URL}${proposal.candidate.preview_url}`}
+            alt=""
+            loading="lazy"
+          />
+        )}
+        <span>
+          <time>{timeLabel}</time>
+          <strong>{proposal.final_caption}</strong>
+          <small>{statusText}</small>
+        </span>
+      </button>
+    );
+  }
+  return (
+    <button
+      type="button"
+      className={className}
+      onClick={() => onSelect(proposal)}
+    >
+      <time>{timeLabel}</time>
+      <span>{proposal.final_caption}</span>
+      <small>{statusText}</small>
+    </button>
+  );
+});
 
 function isMutationResponse(
   value: unknown,
@@ -178,7 +240,7 @@ function defaultSelection(
     (proposal) => proposal.status === "internally_scheduled",
   );
   const nextUpcoming = scheduled.find(
-    (proposal) => new Date(proposalSlot(proposal)).getTime() > nowMs,
+    (proposal) => proposalSlotMs(proposal) > nowMs,
   );
   return (
     needsAttention ??
@@ -207,13 +269,9 @@ export function LineupCalendar({
 }) {
   const initialPublishedSorted = useMemo(
     () =>
-      [...initialPublished]
-        .filter((proposal) => proposal.status === "published")
-        .sort(
-          (first, second) =>
-            new Date(proposalSlot(second)).getTime() -
-            new Date(proposalSlot(first)).getTime(),
-        ),
+      sortProposalsBySlotDescending(
+        initialPublished.filter((proposal) => proposal.status === "published"),
+      ),
     [initialPublished],
   );
   const [lineup, setLineup] = useState(initialLineup);
@@ -274,15 +332,18 @@ export function LineupCalendar({
   );
   const allPosts = useMemo(
     () =>
-      [...lineup.scheduled, ...published].sort(
-        (first, second) =>
-          new Date(proposalSlot(first)).getTime() -
-          new Date(proposalSlot(second)).getTime(),
-      ),
+      sortProposalsBySlot([...lineup.scheduled, ...published]),
     [lineup.scheduled, published],
   );
+  const postsById = useMemo(() => {
+    const map = new Map<number, Proposal>();
+    for (const proposal of allPosts) {
+      if (!map.has(proposal.id)) map.set(proposal.id, proposal);
+    }
+    return map;
+  }, [allPosts]);
   const selected =
-    allPosts.find((proposal) => proposal.id === selectedId) ?? null;
+    selectedId === null ? null : (postsById.get(selectedId) ?? null);
   const [prevSelected, setPrevSelected] = useState<Proposal | null>(selected);
   if (prevSelected !== selected) {
     setPrevSelected(selected);
@@ -312,25 +373,40 @@ export function LineupCalendar({
     [lineup.timezone],
   );
 
-  const scheduledByDate = useMemo(() => {
-    const map = new Map<string, Proposal[]>();
-    for (const proposal of lineup.scheduled) {
-      const key = localDate(proposalSlot(proposal), lineup.timezone);
-      if (!key) continue;
-      map.set(key, [...(map.get(key) ?? []), proposal]);
-    }
-    return map;
-  }, [lineup.scheduled, lineup.timezone]);
-
-  const byDate = useMemo(() => {
-    const map = new Map<string, Proposal[]>();
+  const slotLabels = useMemo(() => {
+    const labels = new Map<Proposal, string>();
     for (const proposal of allPosts) {
-      const key = localDate(proposalSlot(proposal), lineup.timezone);
-      if (!key) continue;
-      map.set(key, [...(map.get(key) ?? []), proposal]);
+      labels.set(
+        proposal,
+        slotFormatter.format(new Date(proposalSlot(proposal))),
+      );
     }
-    return map;
-  }, [allPosts, lineup.timezone]);
+    return labels;
+  }, [allPosts, slotFormatter]);
+  const formatSlot = useCallback(
+    (proposal: Proposal) =>
+      slotLabels.get(proposal) ??
+      slotFormatter.format(new Date(proposalSlot(proposal))),
+    [slotLabels, slotFormatter],
+  );
+  const defaultTimeLabel = useMemo(
+    () => displayTime(lineup.default_time),
+    [lineup.default_time],
+  );
+  const nextOpeningLabel = useMemo(
+    () => slotFormatter.format(new Date(lineup.next_available_at)),
+    [lineup.next_available_at, slotFormatter],
+  );
+
+  const scheduledByDate = useMemo(
+    () => indexProposalsByLocalDate(lineup.scheduled, lineup.timezone),
+    [lineup.scheduled, lineup.timezone],
+  );
+
+  const byDate = useMemo(
+    () => indexProposalsByLocalDate(allPosts, lineup.timezone),
+    [allPosts, lineup.timezone],
+  );
 
   const calendarDays = useMemo(() => {
     const first = new Date(month);
@@ -376,7 +452,7 @@ export function LineupCalendar({
   const pastExternallyScheduled = useMemo(
     () =>
       lineup.scheduled.filter((proposal) => {
-        const instant = new Date(proposalSlot(proposal)).getTime();
+        const instant = proposalSlotMs(proposal);
         return (
           proposal.status === "externally_scheduled" &&
           Number.isFinite(instant) &&
@@ -392,13 +468,29 @@ export function LineupCalendar({
     return lineup.scheduled.filter((proposal) => !pastIds.has(proposal.id));
   }, [lineup.scheduled, pastExternallyScheduled]);
 
+  const draggedProposal = useMemo(
+    () => lineup.scheduled.find((item) => item.id === draggedId),
+    [draggedId, lineup.scheduled],
+  );
+  const draggedProposalDate = useMemo(
+    () =>
+      draggedProposal
+        ? localDate(proposalSlot(draggedProposal), lineup.timezone)
+        : null,
+    [draggedProposal, lineup.timezone],
+  );
+  const recentlyChangedIdSet = useMemo(
+    () => new Set(recentlyChangedIds),
+    [recentlyChangedIds],
+  );
+
   function setNotice(text: string, error = false) {
     setMessage(text);
     setMessageIsError(error);
   }
 
   function proposalIsFuture(proposal: Proposal) {
-    const instant = new Date(proposalSlot(proposal)).getTime();
+    const instant = proposalSlotMs(proposal);
     return Number.isFinite(instant) && instant > nowMs + 5 * 60_000;
   }
 
@@ -447,12 +539,16 @@ export function LineupCalendar({
     return "This post is not in a state that can be changed safely.";
   }
 
-  function select(proposal: Proposal) {
-    if (busy !== null) return;
-    setSelectedId(proposal.id);
-    setMonth(monthStart(proposalSlot(proposal), lineup.timezone));
-    setNotice("");
-  }
+  const select = useCallback(
+    (proposal: Proposal) => {
+      if (busy !== null) return;
+      setSelectedId(proposal.id);
+      setMonth(monthStart(proposalSlot(proposal), lineup.timezone));
+      setMessage("");
+      setMessageIsError(false);
+    },
+    [busy, lineup.timezone],
+  );
 
   function rememberOpener(opener?: HTMLElement) {
     dialogOpener.current =
@@ -1206,7 +1302,7 @@ export function LineupCalendar({
             {lineup.coverage} scheduled{" "}
             {lineup.coverage === 1 ? "post" : "posts"} organized. One Runway post
             per local day in {displayTimezone(lineup.timezone)}. New posts start at{" "}
-            {displayTime(lineup.default_time)}, and every post can use its own time.
+            {defaultTimeLabel}, and every post can use its own time.
             Published posts remain visible as locked history.
           </p>
         </div>
@@ -1311,7 +1407,7 @@ export function LineupCalendar({
         </div>
         <span>
           Next opening ·{" "}
-          {slotFormatter.format(new Date(lineup.next_available_at))}
+          {nextOpeningLabel}
         </span>
       </section>
 
@@ -1354,16 +1450,10 @@ export function LineupCalendar({
                   proposals.find((item) => item.status !== "published") ??
                   proposals[0];
                 const inMonth = day.getUTCMonth() === month.getUTCMonth();
-                const draggedProposal = lineup.scheduled.find(
-                  (item) => item.id === draggedId,
-                );
                 const isDropTarget =
                   dragTargetDate === key &&
                   draggedProposal !== undefined &&
-                  localDate(
-                    proposalSlot(draggedProposal),
-                    lineup.timezone,
-                  ) !== key;
+                  draggedProposalDate !== key;
                 const isSwapTarget =
                   isDropTarget &&
                   proposals.some(
@@ -1398,7 +1488,7 @@ export function LineupCalendar({
                         className={[
                           selectedId === proposal.id ? "selected" : "",
                           draggedId === proposal.id ? "dragging" : "",
-                          recentlyChangedIds.includes(proposal.id)
+                          recentlyChangedIdSet.has(proposal.id)
                             ? "lineup-settled"
                             : "",
                           `status-tone-${statusTone(proposal.status)}`,
@@ -1447,21 +1537,16 @@ export function LineupCalendar({
             </div>
             {agendaPosts.length ? (
               agendaPosts.map((proposal) => (
-                <button
-                  type="button"
+                <LineupPostButton
                   key={proposal.id}
-                  className={[
-                    selectedId === proposal.id ? "selected" : "",
-                    `status-tone-${statusTone(proposal.status)}`,
-                  ]
-                    .filter(Boolean)
-                    .join(" ")}
-                  onClick={() => select(proposal)}
-                >
-                  <time>{slotFormatter.format(new Date(proposalSlot(proposal)))}</time>
-                  <span>{proposal.final_caption}</span>
-                  <small>{statusLabel(proposal.status)}</small>
-                </button>
+                  proposal={proposal}
+                  selected={selectedId === proposal.id}
+                  timeLabel={formatSlot(proposal)}
+                  statusText={statusLabel(proposal.status)}
+                  tone={statusTone(proposal.status)}
+                  withImage={false}
+                  onSelect={select}
+                />
               ))
             ) : (
               <p className="lineup-list-empty">No Runway posts this month.</p>
@@ -1477,34 +1562,16 @@ export function LineupCalendar({
               <div className="lineup-upcoming-list">
                 {currentScheduled.length ? (
                   currentScheduled.map((proposal) => (
-                    <button
-                      type="button"
+                    <LineupPostButton
                       key={proposal.id}
-                      className={[
-                        selectedId === proposal.id ? "selected" : "",
-                        `status-tone-${statusTone(proposal.status)}`,
-                      ]
-                        .filter(Boolean)
-                        .join(" ")}
-                      onClick={() => select(proposal)}
-                    >
-                      {proposal.candidate?.preview_url && (
-                        <img
-                          src={`${API_URL}${proposal.candidate.preview_url}`}
-                          alt=""
-                          loading="lazy"
-                        />
-                      )}
-                      <span>
-                        <time>
-                          {slotFormatter.format(
-                            new Date(proposalSlot(proposal)),
-                          )}
-                        </time>
-                        <strong>{proposal.final_caption}</strong>
-                        <small>{statusLabel(proposal.status)}</small>
-                      </span>
-                    </button>
+                      proposal={proposal}
+                      selected={selectedId === proposal.id}
+                      timeLabel={formatSlot(proposal)}
+                      statusText={statusLabel(proposal.status)}
+                      tone={statusTone(proposal.status)}
+                      withImage
+                      onSelect={select}
+                    />
                   ))
                 ) : (
                   <p className="lineup-list-empty">No upcoming posts.</p>
@@ -1523,34 +1590,16 @@ export function LineupCalendar({
                 </div>
                 <div className="lineup-upcoming-list">
                   {pastExternallyScheduled.map((proposal) => (
-                    <button
-                      type="button"
+                    <LineupPostButton
                       key={proposal.id}
-                      className={[
-                        selectedId === proposal.id ? "selected" : "",
-                        `status-tone-${statusTone(proposal.status)}`,
-                      ]
-                        .filter(Boolean)
-                        .join(" ")}
-                      onClick={() => select(proposal)}
-                    >
-                      {proposal.candidate?.preview_url && (
-                        <img
-                          src={`${API_URL}${proposal.candidate.preview_url}`}
-                          alt=""
-                          loading="lazy"
-                        />
-                      )}
-                      <span>
-                        <time>
-                          {slotFormatter.format(
-                            new Date(proposalSlot(proposal)),
-                          )}
-                        </time>
-                        <strong>{proposal.final_caption}</strong>
-                        <small>{statusLabel(proposal.status)}</small>
-                      </span>
-                    </button>
+                      proposal={proposal}
+                      selected={selectedId === proposal.id}
+                      timeLabel={formatSlot(proposal)}
+                      statusText={statusLabel(proposal.status)}
+                      tone={statusTone(proposal.status)}
+                      withImage
+                      onSelect={select}
+                    />
                   ))}
                 </div>
               </section>
@@ -1567,34 +1616,16 @@ export function LineupCalendar({
                 </div>
                 <div className="lineup-upcoming-list">
                   {published.map((proposal) => (
-                    <button
-                      type="button"
+                    <LineupPostButton
                       key={proposal.id}
-                      className={[
-                        selectedId === proposal.id ? "selected" : "",
-                        "status-tone-success",
-                      ]
-                        .filter(Boolean)
-                        .join(" ")}
-                      onClick={() => select(proposal)}
-                    >
-                      {proposal.candidate?.preview_url && (
-                        <img
-                          src={`${API_URL}${proposal.candidate.preview_url}`}
-                          alt=""
-                          loading="lazy"
-                        />
-                      )}
-                      <span>
-                        <time>
-                          {slotFormatter.format(
-                            new Date(proposalSlot(proposal)),
-                          )}
-                        </time>
-                        <strong>{proposal.final_caption}</strong>
-                        <small>Published</small>
-                      </span>
-                    </button>
+                      proposal={proposal}
+                      selected={selectedId === proposal.id}
+                      timeLabel={formatSlot(proposal)}
+                      statusText="Published"
+                      tone="success"
+                      withImage
+                      onSelect={select}
+                    />
                   ))}
                 </div>
               </section>
@@ -1623,7 +1654,7 @@ export function LineupCalendar({
                       {statusLabel(selected.status)}
                     </span>
                     <time>
-                      {slotFormatter.format(new Date(proposalSlot(selected)))}
+                      {formatSlot(selected)}
                     </time>
                     <h2>{selected.final_caption}</h2>
                   </div>
@@ -1963,16 +1994,10 @@ export function LineupCalendar({
                     <dd>
                       {waitingForYouTube.length ? (
                         <>
-                          {slotFormatter.format(
-                            new Date(proposalSlot(waitingForYouTube[0])),
-                          )}
+                          {formatSlot(waitingForYouTube[0])}
                           {" – "}
-                          {slotFormatter.format(
-                            new Date(
-                              proposalSlot(
-                                waitingForYouTube[waitingForYouTube.length - 1],
-                              ),
-                            ),
+                          {formatSlot(
+                            waitingForYouTube[waitingForYouTube.length - 1],
                           )}
                         </>
                       ) : (
@@ -1992,7 +2017,7 @@ export function LineupCalendar({
                       )}
                       <span>
                         <time>
-                          {slotFormatter.format(new Date(proposalSlot(proposal)))} ·{" "}
+                          {formatSlot(proposal)} ·{" "}
                           {lineup.timezone}
                         </time>
                         <strong>{proposal.final_caption}</strong>

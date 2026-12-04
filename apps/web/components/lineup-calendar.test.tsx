@@ -805,6 +805,51 @@ describe("LineupCalendar", () => {
     expect(inspector).toHaveTextContent("locked history");
   });
 
+  it("keeps equal-time scheduled and published posts in stable input order", () => {
+    const tieIso = "2099-08-08T10:00:00-04:00";
+    const firstTie: Proposal = {
+      ...first,
+      id: 41,
+      planned_publish_at: tieIso,
+      scheduled_publish_at: tieIso,
+      final_caption: "First tied scheduled post",
+    };
+    const secondTie: Proposal = {
+      ...first,
+      id: 42,
+      planned_publish_at: tieIso,
+      scheduled_publish_at: tieIso,
+      final_caption: "Second tied scheduled post",
+    };
+    const publishedTie: Proposal = {
+      ...first,
+      id: 43,
+      status: "published",
+      planned_publish_at: tieIso,
+      scheduled_publish_at: tieIso,
+      final_caption: "Tied published post",
+    };
+
+    render(
+      <LineupCalendar
+        initialLineup={{ ...lineup, scheduled: [firstTie, secondTie] }}
+        initialPublished={[publishedTie]}
+        publishingEnabled
+      />,
+    );
+
+    const buttons = within(screen.getByLabelText("Runway release agenda")).getAllByRole(
+      "button",
+    );
+    expect(
+      buttons.map((button) => button.querySelector("span")?.textContent),
+    ).toEqual([
+      "First tied scheduled post",
+      "Second tied scheduled post",
+      "Tied published post",
+    ]);
+  });
+
   it("locks mutations when malformed state contains two active posts on one date", () => {
     const collision = {
       ...second,
