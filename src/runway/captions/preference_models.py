@@ -358,7 +358,22 @@ class PreferenceModelService:
                     item.strength,
                 )
             )
-        assert feature_names is not None
+        if feature_names is None:
+            model_id = self._persist_insufficient(
+                channel_id=channel_id,
+                target=target,
+                dataset_id=dataset_id,
+                feature_schema_version=schema_version,
+                label_count=len(items),
+                minimum_label_count=minimum,
+                training_configuration=training_configuration,
+                configuration_hash_value=config_hash,
+                reason="preference dataset has no feature rows",
+            )
+            raise InsufficientPreferenceData(
+                f"preference dataset {dataset_id} has no feature rows for {target} "
+                f"(model record {model_id})"
+            )
         train_rows = [row for row in parsed if row[0] == "train"]
         if not train_rows:
             model_id = self._persist_insufficient(

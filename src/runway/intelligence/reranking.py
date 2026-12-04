@@ -307,7 +307,12 @@ class JointMultimodalReranker:
                 ):
                     best = row
                     best_utility = utility
-            assert best is not None
+            if best is None:
+                raise RuntimeError(
+                    "joint reranker could not select a candidate "
+                    f"for channel {channel_id} from {len(remaining)} remaining rows; "
+                    "check for non-finite slate utilities"
+                )
             selected.append(best)
             remaining.remove(best)
         return [row.id for row in selected]

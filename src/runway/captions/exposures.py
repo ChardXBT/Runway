@@ -232,22 +232,22 @@ class CaptionExposureService:
                 ]
             elif decision_type == "edited" and selected is not None and original is not None:
                 comparisons = [original]
-            if comparisons and selected is None:
-                raise RuntimeError("decision comparisons require a selected candidate")
-            for other in comparisons:
-                assert selected is not None
-                self._persist_pair(
-                    session=session,
-                    proposal=proposal,
-                    exposure=exposure,
-                    selected=selected,
-                    other=other,
-                    decision_type=decision_type,
-                    reason_codes=reason_codes,
-                    source_event_id=source_event_id,
-                    source_event_key=source_event_key,
-                    policy_version=policy.version,
-                )
+            if comparisons:
+                if selected is None:
+                    raise RuntimeError("decision comparisons require a selected candidate")
+                for other in comparisons:
+                    self._persist_pair(
+                        session=session,
+                        proposal=proposal,
+                        exposure=exposure,
+                        selected=selected,
+                        other=other,
+                        decision_type=decision_type,
+                        reason_codes=reason_codes,
+                        source_event_id=source_event_id,
+                        source_event_key=source_event_key,
+                        policy_version=policy.version,
+                    )
 
     @staticmethod
     def _legacy_source_key(
