@@ -2,6 +2,7 @@ import json
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from sqlalchemy import select
 
 from runway.analysis.schemas import SearchPlan, SearchQueryFamily
 from runway.analysis.service import AnalysisService
@@ -39,6 +40,16 @@ async def test_offline_discovery_preserves_provenance_scores_and_captions(
     result = await discovery.discover(days=10, provider_name="fixture", dry_run=True)
     assert result["candidates"] == 30
     assert result["accepted"] >= 10
+    with database.session() as session:
+        rows = session.scalars(
+            select(CandidateImage).where(CandidateImage.search_run_id == int(result["run_id"]))
+        ).all()
+        hard_rejected = [row for row in rows if row.hard_rejection_reason is not None]
+        accepted_rows = [row for row in rows if row.hard_rejection_reason is None]
+        assert hard_rejected
+        assert accepted_rows
+        assert all(row.preview_asset_id is None for row in hard_rejected)
+        assert all(row.preview_asset_id is not None for row in accepted_rows)
     candidates = discovery.list_candidates(run_id=int(result["run_id"]), accepted_only=True)
     assert candidates
     top = candidates[0]
