@@ -45,6 +45,7 @@ from runway.platforms.base import (
     TokenSet,
     iso_utc,
     safe_error_summary,
+    token_sensitive_values,
 )
 from runway.platforms.capabilities import Platform
 from runway.platforms.drafts import external_id_candidates
@@ -304,6 +305,7 @@ class SyncService:
                 )
                 return
 
+            sensitive = token_sensitive_values(token)
             steps_to_run: list[tuple[str, Callable[[], dict[str, int]]]] = [
                 ("identity", lambda: self._step_identity(provider, account_id, token)),
                 ("content", lambda: self._step_content(provider, account_id, token)),
@@ -336,7 +338,7 @@ class SyncService:
                     raise
                 except AuthorizationExpired as exc:
                     record["status"] = "failed"
-                    record["error"] = safe_error_summary(exc)
+                    record["error"] = safe_error_summary(exc, sensitive_values=sensitive)
                     final_status = "failed"
                     error_summary = record["error"]
                     steps.append(record)
@@ -349,21 +351,23 @@ class SyncService:
                     break
                 except CapabilityUnsupported as exc:
                     record["status"] = "skipped"
-                    record["error"] = safe_error_summary(exc)
+                    record["error"] = safe_error_summary(exc, sensitive_values=sensitive)
                 except RateLimited as exc:
                     record["status"] = "failed"
-                    record["error"] = f"{safe_error_summary(exc)} (retryable)"
+                    record["error"] = (
+                        f"{safe_error_summary(exc, sensitive_values=sensitive)}" + " (retryable)"
+                    )
                     final_status = "partial"
                     error_summary = record["error"]
                 except ProviderError as exc:
                     record["status"] = "failed"
-                    record["error"] = safe_error_summary(exc)
+                    record["error"] = safe_error_summary(exc, sensitive_values=sensitive)
                     final_status = "partial"
                     error_summary = record["error"]
                 except Exception as exc:  # noqa: BLE001
                     logger.exception("sync step %s failed for account %s", name, account_id)
                     record["status"] = "failed"
-                    record["error"] = safe_error_summary(exc)
+                    record["error"] = safe_error_summary(exc, sensitive_values=sensitive)
                     final_status = "partial"
                     error_summary = record["error"]
                 steps.append(record)
@@ -487,7 +491,7 @@ class SyncService:
                 logger.warning(
                     "instagram totals unavailable for account %s: %s",
                     account_id,
-                    exc.detail,
+                    safe_error_summary(exc, sensitive_values=token_sensitive_values(token)),
                 )
         now = utcnow()
         with self.database.session() as session:

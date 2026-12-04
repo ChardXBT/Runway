@@ -25,6 +25,7 @@ from runway.platforms.base import (
     redact_payload,
     request_may_have_been_delivered,
     safe_error_summary,
+    token_sensitive_values,
 )
 from runway.platforms.capabilities import (
     Capability,
@@ -364,22 +365,33 @@ class InboxService:
                 # not ProviderError; without this branch the action stays
                 # "attempted" forever even though it can never complete.
                 logger.exception("comment reply action %s failed", action_id)
+            sensitive = token_sensitive_values(token)
             with self.database.session() as session:
                 record = _action(session)
                 record.state = "uncertain" if uncertain else "failed"
-                record.error = safe_error_summary(exc)
+                record.error = safe_error_summary(exc, sensitive_values=sensitive)
                 record.completed_at = utcnow()
             if uncertain:
                 logger.warning(
                     "comment reply action %s outcome unknown: %s",
                     action_id,
-                    safe_error_summary(exc),
+                    safe_error_summary(exc, sensitive_values=sensitive),
                 )
                 raise ProviderError(
                     "The reply may have been posted before the connection failed. "
                     "Check the comment on the platform before replying again.",
                     retryable=False,
                     delivery_unknown=True,
+                ) from exc
+            if isinstance(exc, ProviderError):
+                # The API layer reads detail verbatim into the response; the
+                # service exit point sanitizes uniformly so exact token material
+                # echoed by mock or real providers never leaves with the response.
+                raise ProviderError(
+                    safe_error_summary(exc, sensitive_values=sensitive),
+                    retryable=exc.retryable,
+                    status=exc.status,
+                    delivery_unknown=exc.delivery_unknown,
                 ) from exc
             raise
         with self.database.session() as session:

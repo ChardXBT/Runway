@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import re
 from abc import ABC, abstractmethod
+from collections.abc import Iterable
 from datetime import UTC, date, datetime
 from typing import Any, Generic, TypeVar
-from urllib.parse import urlsplit
+from urllib.parse import quote, quote_plus, urlsplit
 
 import httpx
 from pydantic import BaseModel, field_validator
@@ -155,16 +156,150 @@ _CREDENTIAL_PATTERN = re.compile(
     r"(\s*[=:]\s*)[^\s&'\")]+"
 )
 _PERSISTED_ERROR_LIMIT = 500
+# Shorter values risk replacing ordinary words inside error prose; real token
+# material is far longer than this floor.
+_MIN_EXACT_VALUE_LENGTH = 6
+
+_CREDENTIAL_PARAM_NAMES = frozenset(
+    {
+        "access_token",
+        "refresh_token",
+        "id_token",
+        "client_secret",
+        "client_assertion",
+        "code_verifier",
+        "code",
+        "token",
+        "secret",
+        "password",
+        "api_key",
+    }
+)
 
 
-def safe_error_summary(exc: BaseException) -> str:
+def redact_exact_values(text: str, values: Iterable[str] | None) -> str:
+    """Replace verbatim occurrences of known credential material.
+
+    Provider error prose can echo request input without any ``key=value``
+    shape (``token abc… was rejected``), so credential-shape scrubbing alone
+    cannot catch it. Exact replacement against the values actually sent is the
+    only reliable guard for that case.
+    """
+    if not values:
+        return text
+    for value in values:
+        if not isinstance(value, str) or len(value) < _MIN_EXACT_VALUE_LENGTH:
+            continue
+        quoted = quote(value, safe="")
+        form_quoted = quote_plus(value, safe="")
+        for encoded in dict.fromkeys((quoted, form_quoted)):
+            text = _replace_percent_encoded(text, encoded)
+        text = text.replace(value, "[redacted]")
+    return text
+
+
+def _replace_percent_encoded(text: str, encoded: str) -> str:
+    """Replace an encoded credential regardless of percent-escape letter case.
+
+    Percent-encoding hexadecimal digits are case-insensitive, while the literal
+    credential characters around them remain case-sensitive.
+    """
+    if "%" not in encoded:
+        return text.replace(encoded, "[redacted]")
+    parts: list[str] = []
+    index = 0
+    while index < len(encoded):
+        if (
+            encoded[index] == "%"
+            and index + 2 < len(encoded)
+            and all(char in "0123456789ABCDEF" for char in encoded[index + 1 : index + 3])
+        ):
+            parts.append("%")
+            for char in encoded[index + 1 : index + 3]:
+                if char.isalpha():
+                    parts.append(f"[{char.lower()}{char.upper()}]")
+                else:
+                    parts.append(re.escape(char))
+            index += 3
+        else:
+            parts.append(re.escape(encoded[index]))
+            index += 1
+    return re.sub("".join(parts), "[redacted]", text)
+
+
+def token_sensitive_values(token: TokenSet) -> list[str]:
+    values = [token.access_token]
+    if token.refresh_token:
+        values.append(token.refresh_token)
+    return values
+
+
+def response_sensitive_values(response: httpx.Response) -> list[str]:
+    """Credential material carried by the request that produced this response.
+
+    Covers bearer headers, documented query-param grants (Instagram's
+    ig_exchange_token) and form-encoded grant bodies (OAuth token endpoints).
+    Values are extracted verbatim, never logged.
+    """
+    try:
+        request = response.request
+    except RuntimeError:
+        return []
+    if request is None:
+        return []
+    values: list[str] = []
+    authorization = request.headers.get("authorization", "")
+    if authorization.lower().startswith("bearer "):
+        values.append(authorization[7:].strip())
+    for key, value in request.url.params.multi_items():
+        if key in _CREDENTIAL_PARAM_NAMES:
+            values.append(value)
+    try:
+        content = request.content
+    except (httpx.RequestError, RuntimeError):
+        content = b""
+    content_type = request.headers.get("content-type", "")
+    if "application/x-www-form-urlencoded" in content_type or _looks_like_form(content):
+        try:
+            form = httpx.QueryParams(content.decode("utf-8", errors="replace"))
+        except (ValueError, UnicodeDecodeError):
+            form = httpx.QueryParams("")
+        for key, value in form.multi_items():
+            if key in _CREDENTIAL_PARAM_NAMES:
+                values.append(value)
+    return values
+
+
+def _looks_like_form(content: bytes) -> bool:
+    if not content or len(content) > 8192 or b"\x00" in content:
+        return False
+    return b"=" in content and b"&" in content or (b"=" in content and b" " not in content[:200])
+
+
+def redact_provider_error(exc: ProviderError, response: httpx.Response) -> ProviderError:
+    """Strip exact credential material the echoed request carried, in place.
+
+    Mutating the fresh exception instance is deliberate: subclass type,
+    retryable/status flags and the exception chain all survive, while no caller
+    downstream can ever see the unredacted detail.
+    """
+    values = response_sensitive_values(response)
+    if values:
+        exc.detail = redact_exact_values(exc.detail, values)
+        exc.args = (exc.detail,)
+    return exc
+
+
+def safe_error_summary(exc: BaseException, sensitive_values: Iterable[str] | None = None) -> str:
     """Return a one-line error string that is safe to persist.
 
     httpx exception messages can embed the full request URL, and some providers
     still place credentials in query parameters, so anything stored in the
     database (sync run summaries, account ``last_error``, action errors) keeps
     only ``scheme://host/path`` for each URL and has credential-shaped
-    ``key=value`` fragments redacted.
+    ``key=value`` fragments redacted. When the caller knows the exact token
+    material in play, pass ``sensitive_values`` so verbatim echoes of it are
+    redacted as well.
     """
     if isinstance(exc, ProviderError):
         text: str = exc.detail
@@ -182,6 +317,7 @@ def safe_error_summary(exc: BaseException) -> str:
 
     text = _URL_PATTERN.sub(_scrub_url, text)
     text = _CREDENTIAL_PATTERN.sub(r"\1\2[redacted]", text)
+    text = redact_exact_values(text, sensitive_values)
     return text[:_PERSISTED_ERROR_LIMIT]
 
 
