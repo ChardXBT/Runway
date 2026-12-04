@@ -430,6 +430,32 @@ def test_record_selection_pool_accepts_an_empty_pool_without_inventing_exposures
     assert json.loads(audits[0].details_json)["eligible_pool_size"] == 0
 
 
+def test_record_selection_pool_records_zero_selected_as_all_withheld(
+    database: Database,
+    settings: Settings,
+    service: CandidateExposureService,
+) -> None:
+    fixture = _seed_graph(database, settings)
+
+    result = service.record_selection_pool(
+        channel_id=fixture.channel_id,
+        candidate_ids=list(fixture.candidate_ids),
+        selected_ids=[],
+        session_key="generation:zero-selected",
+        diagnostics={},
+    )
+
+    assert result["created"] == 3
+    assert result["eligible_pool_size"] == 3
+    assert result["selected_count"] == 0
+    rows = _exposures(database)
+    assert len(rows) == 3
+    assert {row.event_type for row in rows} == {"eligible_withheld"}
+    assert all(row.display_position is None for row in rows)
+    assert all(row.final_display_probability == 0.0 for row in rows)
+    assert service.report()["propensity_ready"] is True
+
+
 @pytest.mark.parametrize("session_key", ["", " \t\n", "\u2003"])
 def test_record_selection_pool_rejects_blank_session_keys(
     database: Database,
