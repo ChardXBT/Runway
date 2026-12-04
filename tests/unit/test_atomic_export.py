@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import json
 import os
+import sys
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -87,6 +90,53 @@ def test_export_fdopen_failure_closes_descriptor_and_cleans_temporary(
     assert temporary_leftovers == []
 
 
+def test_export_fsyncs_file_before_replace_and_directory_after(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    output = tmp_path / "review.json"
+    events: list[str] = []
+    real_fsync = os.fsync
+    real_replace = os.replace
+
+    def recording_fsync(descriptor: int) -> None:
+        events.append("fsync")
+        real_fsync(descriptor)
+
+    def recording_replace(source: object, destination: object) -> None:
+        events.append("replace")
+        real_replace(source, destination)
+
+    monkeypatch.setattr(os, "fsync", recording_fsync)
+    monkeypatch.setattr(os, "replace", recording_replace)
+    write_text_atomically(output, '{"complete": true}\n', temporary_prefix="reviewer-export-")
+
+    replace_index = events.index("replace")
+    assert "fsync" in events[:replace_index]
+    if sys.platform != "win32":
+        assert "fsync" in events[replace_index + 1 :]
+    assert output.read_text(encoding="utf-8") == '{"complete": true}\n'
+
+
+def test_export_fsync_failure_preserves_final_path_and_cleans_temporary(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    output = tmp_path / "review.json"
+    output.write_text("complete prior export\n", encoding="utf-8")
+
+    def interrupted_fsync(descriptor: int) -> None:
+        raise OSError("simulated fsync interruption")
+
+    monkeypatch.setattr(os, "fsync", interrupted_fsync)
+    with pytest.raises(OSError, match="simulated fsync interruption"):
+        write_text_atomically(output, '{"partial":', temporary_prefix="reviewer-export-")
+
+    assert output.read_text(encoding="utf-8") == "complete prior export\n"
+    temporary_leftovers = [path for path in tmp_path.iterdir() if path != output and path.is_file()]
+    assert temporary_leftovers == []
+
+
 def test_export_replaces_corrupt_unicode_output_with_empty_content(tmp_path: Path) -> None:
     output = tmp_path / "missing" / "nested" / "review-ü.json"
     output.parent.mkdir(parents=True)
@@ -138,6 +188,69 @@ def test_export_replace_failure_allows_complete_retry(
     assert temporary_leftovers == []
 
 
+def test_export_windows_replace_permission_error_retries_until_success(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(sys, "platform", "win32")
+    output = tmp_path / "review.json"
+    real_replace = os.replace
+    attempts = 0
+    sleep_delays: list[float] = []
+
+    def locked_twice_replace(source: object, destination: object) -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts <= 2:
+            raise PermissionError("simulated reader lock")
+        real_replace(source, destination)
+
+    def recording_sleep(seconds: float) -> None:
+        sleep_delays.append(seconds)
+
+    monkeypatch.setattr(os, "replace", locked_twice_replace)
+    monkeypatch.setattr(time, "sleep", recording_sleep)
+    write_text_atomically(output, '{"complete": true}\n', temporary_prefix="reviewer-export-")
+
+    assert attempts == 3
+    assert len(sleep_delays) == 2
+    assert 0 < sleep_delays[0] < sleep_delays[1]
+    assert output.read_text(encoding="utf-8") == '{"complete": true}\n'
+    temporary_leftovers = [path for path in tmp_path.iterdir() if path != output and path.is_file()]
+    assert temporary_leftovers == []
+
+
+def test_export_windows_replace_permission_error_is_raised_after_retries(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(sys, "platform", "win32")
+    output = tmp_path / "review.json"
+    output.write_text("complete prior export\n", encoding="utf-8")
+    attempts = 0
+    sleep_delays: list[float] = []
+
+    def locked_replace(source: object, destination: object) -> None:
+        nonlocal attempts
+        attempts += 1
+        raise PermissionError("simulated persistent reader lock")
+
+    def recording_sleep(seconds: float) -> None:
+        sleep_delays.append(seconds)
+
+    monkeypatch.setattr(os, "replace", locked_replace)
+    monkeypatch.setattr(time, "sleep", recording_sleep)
+    with pytest.raises(PermissionError, match="simulated persistent reader lock"):
+        write_text_atomically(output, '{"partial":', temporary_prefix="reviewer-export-")
+
+    assert attempts == 5
+    assert len(sleep_delays) == 4
+    assert sleep_delays[0] < sleep_delays[-1]
+    assert output.read_text(encoding="utf-8") == "complete prior export\n"
+    temporary_leftovers = [path for path in tmp_path.iterdir() if path != output and path.is_file()]
+    assert temporary_leftovers == []
+
+
 def test_export_huge_unicode_content_is_complete(tmp_path: Path) -> None:
     output = tmp_path / "review.json"
     content = '{"rows": "' + ("ü0" * 350000) + '"}\n'
@@ -146,6 +259,62 @@ def test_export_huge_unicode_content_is_complete(tmp_path: Path) -> None:
 
     assert output.read_text(encoding="utf-8") == content
     assert len(output.read_bytes()) > 1024 * 1024
+    temporary_leftovers = [path for path in tmp_path.iterdir() if path != output and path.is_file()]
+    assert temporary_leftovers == []
+
+
+def test_concurrent_reader_never_sees_partial_export(tmp_path: Path) -> None:
+    output = tmp_path / "review.json"
+    padding = "ü0" * 65536
+    contents = [
+        json.dumps(
+            {"writer": index, "padding": padding},
+            ensure_ascii=False,
+            sort_keys=True,
+        )
+        + "\n"
+        for index in range(16)
+    ]
+    output.write_text(contents[0], encoding="utf-8")
+    errors: list[str] = []
+    start = threading.Barrier(2)
+    writer_done = threading.Event()
+
+    def reader() -> None:
+        start.wait()
+        while not writer_done.is_set():
+            try:
+                content = output.read_text(encoding="utf-8")
+            except PermissionError:
+                continue
+            if content not in contents:
+                errors.append(f"reader saw unknown content of {len(content)} characters")
+                return
+
+    def writer() -> None:
+        start.wait()
+        try:
+            for content in contents[1:]:
+                write_text_atomically(
+                    output,
+                    content,
+                    temporary_prefix="reviewer-export-",
+                )
+        except Exception as exc:
+            errors.append(f"writer failed: {exc!r}")
+        finally:
+            writer_done.set()
+
+    reader_thread = threading.Thread(target=reader)
+    writer_thread = threading.Thread(target=writer)
+    reader_thread.start()
+    writer_thread.start()
+    writer_thread.join()
+    reader_thread.join()
+
+    assert errors == []
+    assert output.read_text(encoding="utf-8") == contents[-1]
+    assert json.loads(output.read_text(encoding="utf-8"))["writer"] == 15
     temporary_leftovers = [path for path in tmp_path.iterdir() if path != output and path.is_file()]
     assert temporary_leftovers == []
 
