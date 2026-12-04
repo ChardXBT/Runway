@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
+import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -218,6 +221,85 @@ def test_codex_runtime_blocks_api_key_authentication(
 
     with pytest.raises(PaidApiAuthenticationBlocked):
         runtime.login_status()
+
+
+@pytest.mark.parametrize("returncode", [0, 1])
+def test_codex_login_interactive_uses_timeout_and_preserves_returncode(
+    returncode: int,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = Settings(data_dir=tmp_path / "data", agent_runtime="codex")
+    calls: list[tuple[list[str], dict[str, Any]]] = []
+
+    def fake_run(command: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls.append((command, kwargs))
+        return subprocess.CompletedProcess(command, returncode)
+
+    monkeypatch.setattr(runtime_module.subprocess, "run", fake_run)
+    runtime = CodexAgentRuntime(settings, command_prefix=["codex-test"])
+
+    assert runtime.login_interactive() == returncode
+
+    command, kwargs = calls[0]
+    assert command == ["codex-test", "login"]
+    assert kwargs["cwd"] == settings.project_root
+    assert kwargs["check"] is False
+    assert kwargs["timeout"] == runtime_module._CODEX_INTERACTIVE_LOGIN_TIMEOUT_SECONDS
+
+
+def test_codex_login_interactive_timeout_returns_124_with_a_clear_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    settings = Settings(data_dir=tmp_path / "data", agent_runtime="codex")
+
+    def fake_run(command: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+
+    monkeypatch.setattr(runtime_module.subprocess, "run", fake_run)
+    runtime = CodexAgentRuntime(settings, command_prefix=["codex-test"])
+
+    assert runtime.login_interactive() == 124
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "Codex login exceeded the 600-second timeout" in captured.err
+    assert "runway agent login" in captured.err
+
+
+def test_codex_login_interactive_slow_child_is_stopped(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = Settings(data_dir=tmp_path / "data", agent_runtime="codex")
+    pid_file = tmp_path / "codex-login.pid"
+    slow_cli = tmp_path / "slow-codex.py"
+    pid_literal = repr(str(pid_file))
+    slow_cli.write_text(
+        "import os\n"
+        "import pathlib\n"
+        "import time\n"
+        f"pathlib.Path({pid_literal}).write_text(str(os.getpid()), encoding='utf-8')\n"
+        "time.sleep(5)\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(runtime_module, "_CODEX_INTERACTIVE_LOGIN_TIMEOUT_SECONDS", 0.5)
+    runtime = CodexAgentRuntime(
+        settings,
+        command_prefix=[sys.executable, str(slow_cli)],
+    )
+
+    started = time.monotonic()
+    assert runtime.login_interactive() == 124
+    elapsed = time.monotonic() - started
+
+    assert elapsed < 2
+    child_pid = int(pid_file.read_text(encoding="utf-8"))
+    if os.name == "posix":
+        with pytest.raises(ProcessLookupError):
+            os.kill(child_pid, 0)
 
 
 @pytest.mark.asyncio
