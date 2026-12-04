@@ -13,6 +13,8 @@ from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from runway.intelligence.atomic_export import write_text_atomically
+
 DATABASE_ARCHIVE_NAME = "runway-database.db.gz"
 MEDIA_ARCHIVE_NAME = "runway-operational-media.zip"
 MANIFEST_NAME = "runway-database-manifest.json"
@@ -230,9 +232,10 @@ def create_release(
             "logs, reports, backups, and migration rehearsals",
         ],
     }
-    manifest_path.write_text(
+    write_text_atomically(
+        manifest_path,
         json.dumps(manifest, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
+        temporary_prefix="runway-database-manifest-",
     )
     verify_release(
         manifest_path=manifest_path,
