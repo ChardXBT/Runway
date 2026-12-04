@@ -1,8 +1,10 @@
+from __future__ import annotations
+
 import json
 import os
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import cast
+from typing import Any, TextIO, cast
 
 import pytest
 from playwright.sync_api import Page
@@ -30,6 +32,21 @@ class FixedDatetime:
     @staticmethod
     def now(_timezone: object) -> datetime:
         return datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
+
+
+class PartialThenFailWriter:
+    def __init__(self, handle: TextIO) -> None:
+        self.handle = handle
+
+    def __enter__(self) -> PartialThenFailWriter:
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        self.handle.close()
+
+    def write(self, content: str) -> int:
+        self.handle.write(content[:8])
+        raise OSError("simulated diagnostic write interruption")
 
 
 def test_surface_growth_ignores_layout_height_jitter() -> None:
@@ -82,4 +99,51 @@ def test_save_diagnostics_uses_atomic_replace_and_preserves_formats(
     assert base.with_suffix(".html").read_bytes() == page.html.encode("utf-8")
     assert base.with_suffix(".png").read_bytes() == b"fake png"
     assert page.screenshots == [(str(base.with_suffix(".png")), False)]
+    assert list(snapshots.glob("*.tmp")) == []
+
+
+@pytest.mark.parametrize(("failure_call", "failed_suffix"), [(1, ".json"), (2, ".html")])
+def test_save_diagnostics_interrupted_write_preserves_existing_file_and_cleans_temp(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failure_call: int,
+    failed_suffix: str,
+) -> None:
+    settings = Settings(data_dir=tmp_path / "data")
+    snapshots = settings.resolved_data_dir / "snapshots"
+    snapshots.mkdir(parents=True)
+    base = snapshots / "capture-7-3-20260102T030405Z"
+    old_json = '{"old": true}\n'
+    old_html = "<html>old complete diagnostic</html>"
+    base.with_suffix(".json").write_text(old_json, encoding="utf-8")
+    base.with_suffix(".html").write_text(old_html, encoding="utf-8")
+    service = BrowserCaptureService(cast(CaptureService, None), settings)
+    page = DiagnosticPage()
+    fdopen_calls = 0
+    real_fdopen = os.fdopen
+
+    def interrupted_fdopen(descriptor: int, *args: Any, **kwargs: Any) -> Any:
+        nonlocal fdopen_calls
+        fdopen_calls += 1
+        handle = real_fdopen(descriptor, *args, **kwargs)
+        if fdopen_calls == failure_call:
+            return PartialThenFailWriter(handle)
+        return handle
+
+    monkeypatch.setattr(os, "fdopen", interrupted_fdopen)
+    monkeypatch.setattr(browser_module, "datetime", FixedDatetime)
+    details = {"diagnostics": [{"code": "card_parse_count", "message": "new complete write"}]}
+
+    with pytest.raises(OSError, match="simulated diagnostic write interruption"):
+        service._save_diagnostics(cast(Page, page), 7, 3, details, True)
+
+    if failed_suffix == ".json":
+        assert base.with_suffix(".json").read_text(encoding="utf-8") == old_json
+    else:
+        expected_json = json.dumps(details, indent=2, default=str)
+        assert base.with_suffix(".json").read_bytes() == expected_json.encode("utf-8")
+    assert base.with_suffix(failed_suffix).read_text(encoding="utf-8") == (
+        old_json if failed_suffix == ".json" else old_html
+    )
+    assert base.with_suffix(".html").read_text(encoding="utf-8") == old_html
     assert list(snapshots.glob("*.tmp")) == []
