@@ -34,6 +34,7 @@ from runway.db.models import (
     SyncRun,
     utcnow,
 )
+from runway.platforms.account_metadata import metadata_dict
 from runway.platforms.base import (
     AuthorizationExpired,
     CapabilityUnsupported,
@@ -500,7 +501,7 @@ class SyncService:
             account.profile_url = identity.profile_url
             account.account_type = identity.account_type
             account.last_verified_at = now
-            metadata = json.loads(account.metadata_json or "{}")
+            metadata = metadata_dict(account.metadata_json)
             metadata["raw"] = identity.raw
             if totals:
                 metadata["total_value_metrics"] = totals
