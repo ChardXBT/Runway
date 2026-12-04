@@ -14,7 +14,7 @@ import threading
 import time
 from collections.abc import Callable
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Protocol, TypeVar, cast
@@ -238,6 +238,12 @@ class YouTubeBrowserAdapter(Protocol):
     async def remove(self, post: PreparedPost) -> BrowserMutationReceipt: ...
 
 
+@dataclass
+class _ScheduleSyncProgress:
+    submitted: bool = False
+    screenshots: list[str] = field(default_factory=list)
+
+
 class PlaywrightYouTubeAdapter:
     """Visible, persistent-profile YouTube adapter with no challenge bypass."""
 
@@ -438,10 +444,31 @@ class PlaywrightYouTubeAdapter:
                 context.close()
 
     def _schedule_sync(self, post: PreparedPost) -> BrowserScheduleReceipt:
+        progress = _ScheduleSyncProgress()
+        try:
+            return self._schedule_sync_in_browser(post, progress)
+        except Exception as exc:
+            if progress.submitted:
+                return BrowserScheduleReceipt(
+                    submitted=True,
+                    verified=False,
+                    screenshot_paths=list(progress.screenshots),
+                    detail=(
+                        "YouTube submission occurred but browser completion was inconclusive: "
+                        f"{type(exc).__name__}: {exc}"
+                    ),
+                )
+            raise
+
+    def _schedule_sync_in_browser(
+        self,
+        post: PreparedPost,
+        progress: _ScheduleSyncProgress,
+    ) -> BrowserScheduleReceipt:
         from playwright.sync_api import sync_playwright
 
         timestamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
-        screenshots: list[str] = []
+        screenshots = progress.screenshots
         submitted = False
         with self._browser_lock, sync_playwright() as playwright:
             context = self._launch_publisher_context(playwright)
@@ -527,6 +554,7 @@ class PlaywrightYouTubeAdapter:
                 # From this point onward a browser/process failure is ambiguous. Mark it as
                 # possibly submitted before clicking so Runway never offers an unsafe retry.
                 submitted = True
+                progress.submitted = True
                 schedule_button.click()
                 page.wait_for_timeout(1800)
                 self._stop_on_challenge(page)
