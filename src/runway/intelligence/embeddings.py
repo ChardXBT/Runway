@@ -869,18 +869,40 @@ class RepresentationStore:
         source_content_hash: str,
         metadata: dict[str, object] | None = None,
     ) -> RepresentationRecord:
-        with self.database.session() as session:
-            return self.persist_in_session(
-                session,
+        try:
+            with self.database.session() as session:
+                return self.persist_in_session(
+                    session,
+                    channel_id=channel_id,
+                    entity_type=entity_type,
+                    entity_id=entity_id,
+                    field=field,
+                    modality=modality,
+                    result=result,
+                    source_content_hash=source_content_hash,
+                    metadata=metadata,
+                )
+        except IntegrityError:
+            # Two workers can pass the exact pre-check concurrently. The unique
+            # identity constraint is the final serialization point: after it
+            # rejects the loser, the identical winner is committed and safe to
+            # adopt. If no exact row exists this was a different integrity
+            # failure and must remain an error.
+            exact = self.get_exact(
                 channel_id=channel_id,
                 entity_type=entity_type,
                 entity_id=entity_id,
                 field=field,
-                modality=modality,
-                result=result,
+                purpose=result.purpose,
+                provider=result.provider,
+                model=result.model,
+                model_version=result.version,
                 source_content_hash=source_content_hash,
-                metadata=metadata,
+                configuration_hash=result.configuration_hash,
             )
+            if exact is not None:
+                return exact
+            raise
 
     @staticmethod
     def persist_in_session(
