@@ -453,7 +453,10 @@ def test_record_selection_pool_records_zero_selected_as_all_withheld(
     assert {row.event_type for row in rows} == {"eligible_withheld"}
     assert all(row.display_position is None for row in rows)
     assert all(row.final_display_probability == 0.0 for row in rows)
-    assert service.report()["propensity_ready"] is True
+    report = service.report()
+    assert report["largest_cluster_share"] is None
+    assert report["cluster_count"] == 0
+    assert report["propensity_ready"] is True
 
 
 @pytest.mark.parametrize("session_key", ["", " \t\n", "\u2003"])
