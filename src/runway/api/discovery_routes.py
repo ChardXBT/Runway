@@ -21,7 +21,7 @@ class SearchRunRequest(BaseModel):
 
 
 class CandidateRejectRequest(BaseModel):
-    reason: str = "user_rejected"
+    reason: str = Field(default="user_rejected", min_length=1)
 
 
 def build_discovery_router(database: Database, settings: Settings) -> APIRouter:
