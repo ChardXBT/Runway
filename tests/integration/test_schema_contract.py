@@ -5,12 +5,13 @@ import json
 from pathlib import Path
 
 from alembic.config import Config
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, text
 
 from alembic import command
 from runway.config import Settings
 from runway.db.schema_contract import (
     compare_schema_snapshots,
+    normalized_schema,
     schema_fingerprint,
     schema_snapshot,
 )
@@ -158,3 +159,110 @@ def test_schema_comparison_identifies_changed_column_attributes(
     changed = proposal_differences["changed_columns"]
     assert isinstance(changed, list)
     assert changed[0]["expected"]["name"] == "status"
+
+
+def test_partial_index_predicates_are_in_contract_and_detect_changes(tmp_path: Path) -> None:
+    settings = Settings(data_dir=tmp_path / "partial-index")
+    _migrate(settings, "head")
+    engine = create_engine(settings.database_url)
+    expected = schema_snapshot(engine)
+    engine.dispose()
+    contract = expected["contract"]
+    assert isinstance(contract, dict)
+    tables = contract["tables"]
+    assert isinstance(tables, dict)
+    sync_runs = tables["sync_runs"]
+    assert isinstance(sync_runs, dict)
+    indexes = sync_runs["indexes"]
+    assert isinstance(indexes, list)
+    running_index = next(
+        row
+        for row in indexes
+        if isinstance(row, dict) and row.get("name") == "ux_sync_runs_account_running"
+    )
+    assert running_index.get("where") == "status = 'running'"
+    unchanged_fingerprint = expected["fingerprint"]
+
+    observed = copy.deepcopy(expected)
+    observed_contract = observed["contract"]
+    assert isinstance(observed_contract, dict)
+    observed_tables = observed_contract["tables"]
+    assert isinstance(observed_tables, dict)
+    observed_sync_runs = observed_tables["sync_runs"]
+    assert isinstance(observed_sync_runs, dict)
+    observed_indexes = observed_sync_runs["indexes"]
+    assert isinstance(observed_indexes, list)
+    changed_index = next(
+        row
+        for row in observed_indexes
+        if isinstance(row, dict) and row.get("name") == "ux_sync_runs_account_running"
+    )
+    for changed_where in (None, "status = 'completed'"):
+        changed_index["where"] = changed_where
+        observed["fingerprint"] = schema_fingerprint(observed_contract)
+
+        assert observed["fingerprint"] != unchanged_fingerprint
+        comparison = compare_schema_snapshots(expected, observed)
+        assert comparison["matches"] is False
+        differences = comparison["differences"]
+        assert isinstance(differences, dict)
+        table_differences = differences["tables"]
+        assert isinstance(table_differences, dict)
+        changed = table_differences["sync_runs"]["changed_indexes"]
+        assert changed[0]["expected"]["where"] is not None
+        assert changed[0]["observed"]["where"] == changed_where
+
+
+def test_partial_index_predicate_preserves_string_literal_whitespace(tmp_path: Path) -> None:
+    predicates = []
+    for name, predicate in (
+        ("wide", "status = 'a  b'"),
+        ("narrow", "status = 'a b'"),
+    ):
+        engine = create_engine(f"sqlite:///{tmp_path / name}.sqlite")
+        with engine.begin() as connection:
+            connection.execute(text("CREATE TABLE example (status TEXT)"))
+            connection.execute(
+                text(f"CREATE INDEX ix_example_status ON example(status) WHERE {predicate}")
+            )
+        contract = normalized_schema(engine)
+        engine.dispose()
+        tables = contract["tables"]
+        assert isinstance(tables, dict)
+        example = tables["example"]
+        assert isinstance(example, dict)
+        indexes = example["indexes"]
+        assert isinstance(indexes, list)
+        assert isinstance(indexes[0], dict)
+        predicates.append(indexes[0]["where"])
+
+    assert predicates == ["status = 'a  b'", "status = 'a b'"]
+
+
+def test_partial_index_predicate_whitespace_is_normalized(tmp_path: Path) -> None:
+    contracts = []
+    for name, predicate in (
+        ("canonical", "status = 'running'"),
+        ("spaced", "  status   =\n\t 'running'  "),
+    ):
+        engine = create_engine(f"sqlite:///{tmp_path / name}.sqlite")
+        with engine.begin() as connection:
+            connection.execute(text("CREATE TABLE example (status TEXT)"))
+            connection.execute(
+                text(f"CREATE INDEX ix_example_status ON example(status) WHERE {predicate}")
+            )
+        contracts.append(normalized_schema(engine))
+        engine.dispose()
+
+    def only_index_where(contract: object) -> object:
+        assert isinstance(contract, dict)
+        tables = contract["tables"]
+        assert isinstance(tables, dict)
+        example = tables["example"]
+        assert isinstance(example, dict)
+        indexes = example["indexes"]
+        assert isinstance(indexes, list)
+        assert isinstance(indexes[0], dict)
+        return indexes[0]["where"]
+
+    assert only_index_where(contracts[0]) == only_index_where(contracts[1]) == "status = 'running'"
