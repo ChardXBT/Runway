@@ -139,7 +139,7 @@ def test_write_json_creates_missing_parent_directories(tmp_path: Path) -> None:
     assert leftovers == []
 
 
-@pytest.mark.parametrize("writer_kind", ["write_json", "write_report"])
+@pytest.mark.parametrize("writer_kind", ["write_json", "write_markdown", "write_report"])
 def test_concurrent_readers_never_observe_partial_report(
     tmp_path: Path,
     writer_kind: str,
@@ -147,7 +147,9 @@ def test_concurrent_readers_never_observe_partial_report(
     destination = tmp_path / "state.json"
     iterations = 300
     observed_iterations: list[int] = []
+    observed_reads = 0
     decode_errors: list[json.JSONDecodeError] = []
+    malformed_reads: list[str] = []
     writer_finished = threading.Event()
 
     def payload(index: int) -> dict[str, object]:
@@ -156,8 +158,18 @@ def test_concurrent_readers_never_observe_partial_report(
     def write(index: int) -> None:
         if writer_kind == "write_json":
             write_json(destination, payload(index))
+        elif writer_kind == "write_markdown":
+            write_markdown(destination, "Report", payload(index))
         else:
             NeuralChallengerEvaluator.write_report(payload(index), destination)
+
+    expected_markdown: set[str] | None = None
+    if writer_kind == "write_markdown":
+        expected_dir = tmp_path / "expected"
+        expected_dir.mkdir()
+        for index in range(iterations):
+            write_markdown(expected_dir / f"{index}.md", "Report", payload(index))
+        expected_markdown = {path.read_text(encoding="utf-8") for path in expected_dir.iterdir()}
 
     def writer() -> None:
         for index in range(iterations):
@@ -165,18 +177,24 @@ def test_concurrent_readers_never_observe_partial_report(
         writer_finished.set()
 
     def reader() -> None:
+        nonlocal observed_reads
         while True:
             try:
                 text = destination.read_text(encoding="utf-8")
             except FileNotFoundError:
                 text = None
             if text is not None:
-                try:
-                    loaded = json.loads(text)
-                except json.JSONDecodeError as exc:
-                    decode_errors.append(exc)
+                observed_reads += 1
+                if expected_markdown is not None:
+                    if text not in expected_markdown:
+                        malformed_reads.append(text[:80])
                 else:
-                    observed_iterations.append(int(loaded["iteration"]))
+                    try:
+                        loaded = json.loads(text)
+                    except json.JSONDecodeError as exc:
+                        decode_errors.append(exc)
+                    else:
+                        observed_iterations.append(int(loaded["iteration"]))
             if writer_finished.is_set():
                 break
 
@@ -188,6 +206,9 @@ def test_concurrent_readers_never_observe_partial_report(
         reader_future.result()
 
     assert decode_errors == []
-    assert observed_iterations
-    assert all(0 <= index < iterations for index in observed_iterations)
+    assert malformed_reads == []
+    assert observed_reads > 0
+    if expected_markdown is None:
+        assert observed_iterations
+        assert all(0 <= index < iterations for index in observed_iterations)
     assert not [path for path in tmp_path.iterdir() if path != destination and path.is_file()]
