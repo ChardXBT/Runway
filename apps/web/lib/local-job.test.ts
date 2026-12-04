@@ -61,12 +61,19 @@ describe("LocalJobView", () => {
     expect(localJobIsPending(success, "save")).toBe(false);
   });
 
-  it("requires success values and explicit uncertainty in error states", () => {
+  it("requires success values and explicit uncertainty in incomplete states", () => {
     // @ts-expect-error success jobs must carry the verified value.
     const missingSuccessValue: TestJob = {
       kind: "success",
       operation: "save",
       message: "Saved.",
+    };
+    // @ts-expect-error pending jobs must declare whether they are recovering uncertain work.
+    const missingPendingUncertainty: TestJob = {
+      kind: "pending",
+      operation: "check",
+      message: "Checking…",
+      value: null,
     };
     // @ts-expect-error error jobs must declare whether the mutation outcome is uncertain.
     const missingErrorUncertainty: TestJob = {
@@ -77,6 +84,7 @@ describe("LocalJobView", () => {
     };
 
     expect(missingSuccessValue.kind).toBe("success");
+    expect(missingPendingUncertainty.kind).toBe("pending");
     expect(missingErrorUncertainty.kind).toBe("error");
   });
 });
