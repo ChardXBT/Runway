@@ -22,6 +22,7 @@ from runway.capture.schemas import ExtractedPost, ExtractionDiagnostic
 from runway.capture.service import CaptureResult, CaptureService
 from runway.config import Settings
 from runway.domain.enums import CaptureMode
+from runway.intelligence.atomic_export import write_text_atomically
 
 
 class CapturePaused(RuntimeError):
@@ -457,9 +458,15 @@ class BrowserCaptureService:
     ) -> None:
         stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
         base = self.settings.resolved_data_dir / "snapshots" / f"capture-{run_id}-{cycle}-{stamp}"
-        base.with_suffix(".json").write_text(
-            json.dumps(details, indent=2, default=str), encoding="utf-8"
+        write_text_atomically(
+            base.with_suffix(".json"),
+            json.dumps(details, indent=2, default=str),
+            temporary_prefix="capture-diagnostics-",
         )
         page.screenshot(path=str(base.with_suffix(".png")), full_page=False)
         if save_html:
-            base.with_suffix(".html").write_text(page.content(), encoding="utf-8")
+            write_text_atomically(
+                base.with_suffix(".html"),
+                page.content(),
+                temporary_prefix="capture-diagnostics-",
+            )
