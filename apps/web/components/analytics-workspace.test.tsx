@@ -3,6 +3,7 @@ import {
   fireEvent,
   render,
   screen,
+  waitFor,
 } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -47,6 +48,34 @@ function jsonResponse(payload: unknown, status = 200) {
     status,
     headers: { "Content-Type": "application/json" },
   });
+}
+
+const realAbortTimeout = AbortSignal.timeout.bind(AbortSignal);
+
+function useShortAbortTimeout() {
+  const requestedTimeouts: number[] = [];
+  vi.spyOn(AbortSignal, "timeout").mockImplementation((ms) => {
+    requestedTimeouts.push(ms);
+    return realAbortTimeout(10);
+  });
+  return requestedTimeouts;
+}
+
+function stalledFetchImplementation(
+  _input: RequestInfo | URL,
+  options?: RequestInit,
+) {
+  return new Promise<Response>((_resolve, reject) => {
+    const signal = options?.signal;
+    if (!signal) return;
+    const abort = () => reject(signal.reason);
+    if (signal.aborted) abort();
+    else signal.addEventListener("abort", abort, { once: true });
+  });
+}
+
+function stalledFetch() {
+  return vi.fn(stalledFetchImplementation);
 }
 
 const analytics: AccountAnalytics = {
@@ -94,7 +123,12 @@ const analytics: AccountAnalytics = {
 };
 
 describe("AnalyticsWorkspace", () => {
-  afterEach(cleanup);
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
 
   it("renders account and range segmented controls linking to URL params", () => {
     render(
@@ -209,6 +243,79 @@ describe("AnalyticsWorkspace", () => {
       />,
     );
     expect(screen.getByText("Data through Jul 2")).toBeInTheDocument();
+  });
+
+  it("bounds a stalled sync start and returns it to a retryable error state", async () => {
+    const timeoutRequests = useShortAbortTimeout();
+    const fetchMock = stalledFetch();
+    vi.stubGlobal("fetch", fetchMock);
+    const empty: AccountAnalytics = {
+      ...analytics,
+      series: [],
+      snapshot_series: [],
+      top_content: [],
+      kpis: [],
+    };
+    render(
+      <AnalyticsWorkspace
+        accounts={[youtubeAccount]}
+        account={youtubeAccount}
+        analytics={empty}
+        analyticsFailed={false}
+        range="28"
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Sync now" }));
+
+    await waitFor(() =>
+      expect(screen.getByRole("status")).toHaveTextContent(/timeout/i),
+    );
+    expect(screen.getByRole("button", { name: "Sync now" })).toBeEnabled();
+    expect(timeoutRequests).toEqual([15_000]);
+    const options = fetchMock.mock.calls[0][1];
+    expect(options?.signal).toBeInstanceOf(AbortSignal);
+    expect(options?.signal?.aborted).toBe(true);
+  });
+
+  it("bounds a stalled sync progress check and surfaces the failure", async () => {
+    const timeoutRequests = useShortAbortTimeout();
+    const fetchMock = vi.fn();
+    fetchMock
+      .mockResolvedValueOnce(jsonResponse({ run_id: 3 }, 202))
+      .mockImplementationOnce(stalledFetchImplementation);
+    vi.stubGlobal("fetch", fetchMock);
+    const empty: AccountAnalytics = {
+      ...analytics,
+      series: [],
+      snapshot_series: [],
+      top_content: [],
+      kpis: [],
+    };
+    render(
+      <AnalyticsWorkspace
+        accounts={[youtubeAccount]}
+        account={youtubeAccount}
+        analytics={empty}
+        analyticsFailed={false}
+        range="28"
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Sync now" }));
+
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2), {
+      timeout: 2_500,
+    });
+    await waitFor(() =>
+      expect(screen.getByRole("status")).toHaveTextContent(/timeout/i),
+    );
+    expect(screen.getByRole("button", { name: "Sync now" })).toBeEnabled();
+    expect(timeoutRequests).toEqual([15_000, 15_000]);
+    const options = fetchMock.mock.calls[1][1] as RequestInit;
+    expect(options.signal).toBeInstanceOf(AbortSignal);
+    expect(options.signal?.aborted).toBe(true);
+    expect(fetchMock.mock.calls[1][0]).toContain("/api/platforms/sync-runs/3");
   });
 
   it("polls a queued sync run until it completes", async () => {

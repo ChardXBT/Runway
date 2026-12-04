@@ -17,6 +17,8 @@ import {
 import { isContentListResponse } from "@/lib/guards";
 import type { ContentDetail, ContentItem } from "@/lib/types";
 
+const CONTENT_ACTION_TIMEOUT_MS = 15_000;
+
 export function ContentDetailView({ detail }: { detail: ContentDetail }) {
   const routerTitle =
     detail.title ?? excerpt(detail.caption, 80) ?? "(no caption)";
@@ -46,6 +48,7 @@ export function ContentDetailView({ detail }: { detail: ContentDetail }) {
       const params = new URLSearchParams({ q: query, limit: "8" });
       const response = await fetch(`${API_URL}/api/content?${params}`, {
         cache: "no-store",
+        signal: AbortSignal.timeout(CONTENT_ACTION_TIMEOUT_MS),
       });
       const payload = await readApiJson(response, {
         validate: isContentListResponse,
@@ -142,6 +145,7 @@ export function ContentDetailView({ detail }: { detail: ContentDetail }) {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ group_id: null }),
+        signal: AbortSignal.timeout(CONTENT_ACTION_TIMEOUT_MS),
       });
       await readApiJson(response, {
         validate: (value): value is { id: number } =>

@@ -15,6 +15,8 @@ import type {
   PlatformsResponse,
 } from "@/lib/types";
 
+const DRAFT_WRITE_TIMEOUT_MS = 15_000;
+
 const PLATFORM_ORDER: PlatformKind[] = ["youtube", "instagram", "tiktok"];
 const CAPTION_LIMITS: Record<PlatformKind, string> = {
   youtube: "YouTube title 100 / description 5,000",
@@ -221,6 +223,7 @@ function NewDraftForm({
           scheduled_for: localInputToIso(scheduledFor),
           targets,
         }),
+        signal: AbortSignal.timeout(DRAFT_WRITE_TIMEOUT_MS),
       });
       const draft = await readApiJson(response, {
         validate: isDraft,
@@ -377,6 +380,7 @@ function DraftCard({
           scheduled_for: localInputToIso(scheduledFor),
           clear_schedule: scheduledFor === "",
         }),
+        signal: AbortSignal.timeout(DRAFT_WRITE_TIMEOUT_MS),
       });
       const updated = await readApiJson(response, {
         validate: isDraft,

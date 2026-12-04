@@ -9,6 +9,8 @@ import { API_URL } from "@/lib/api";
 import { localDate, localTime } from "@/lib/datetime";
 import type { AssistedPublishingWorkspace as Workspace } from "@/lib/types";
 
+const IMAGE_DOWNLOAD_TIMEOUT_MS = 15_000;
+
 export function AssistedPublishingWorkspace({
   workspace,
   onClose,
@@ -74,7 +76,10 @@ export function AssistedPublishingWorkspace({
   async function downloadImage() {
     setDownloadState("Downloading…");
     try {
-      const response = await fetch(imageUrl, { cache: "no-store" });
+      const response = await fetch(imageUrl, {
+        cache: "no-store",
+        signal: AbortSignal.timeout(IMAGE_DOWNLOAD_TIMEOUT_MS),
+      });
       if (!response.ok) throw new Error("image download failed");
       const blob = await response.blob();
       const objectUrl = URL.createObjectURL(blob);

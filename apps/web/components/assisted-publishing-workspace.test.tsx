@@ -4,6 +4,29 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AssistedPublishingWorkspace as Workspace } from "@/lib/types";
 import { AssistedPublishingWorkspace } from "./assisted-publishing-workspace";
 
+const realAbortTimeout = AbortSignal.timeout.bind(AbortSignal);
+
+function useShortAbortTimeout() {
+  const requestedTimeouts: number[] = [];
+  vi.spyOn(AbortSignal, "timeout").mockImplementation((ms) => {
+    requestedTimeouts.push(ms);
+    return realAbortTimeout(10);
+  });
+  return requestedTimeouts;
+}
+
+function stalledFetch() {
+  return vi.fn((_input: RequestInfo | URL, options?: RequestInit) =>
+    new Promise<Response>((_resolve, reject) => {
+      const signal = options?.signal;
+      if (!signal) return;
+      const abort = () => reject(signal.reason);
+      if (signal.aborted) abort();
+      else signal.addEventListener("abort", abort, { once: true });
+    }),
+  );
+}
+
 const workspace: Workspace = {
   mode: "assisted",
   channel_name: "Qlob",
@@ -52,6 +75,28 @@ describe("AssistedPublishingWorkspace", () => {
       { timeout: 3000 },
     );
     expect(screen.getByRole("button", { name: "Image downloaded" })).toBeEnabled();
+  });
+
+  it("bounds a stalled image download and leaves the manual fallback available", async () => {
+    const timeoutRequests = useShortAbortTimeout();
+    const fetchMock = stalledFetch();
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<AssistedPublishingWorkspace workspace={workspace} onClose={vi.fn()} />);
+    fireEvent.click(screen.getByRole("button", { name: "Download exact image" }));
+
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: /Download failed — open image/ }),
+      ).toBeEnabled(),
+    );
+    expect(
+      screen.getByRole("link", { name: "Open exact image" }).getAttribute("href"),
+    ).toContain("/media/approved/example.png");
+    expect(timeoutRequests).toEqual([15_000]);
+    const options = fetchMock.mock.calls[0][1];
+    expect(options?.signal).toBeInstanceOf(AbortSignal);
+    expect(options?.signal?.aborted).toBe(true);
   });
 
   it("renders generated schedule fixtures in each synthetic workspace timezone across DST", () => {

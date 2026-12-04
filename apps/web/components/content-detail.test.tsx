@@ -67,6 +67,30 @@ function jsonResponse(payload: unknown, status = 200) {
   });
 }
 
+const realAbortTimeout = AbortSignal.timeout.bind(AbortSignal);
+
+function useShortAbortTimeout() {
+  const requestedTimeouts: number[] = [];
+  vi.spyOn(AbortSignal, "timeout").mockImplementation((ms) => {
+    requestedTimeouts.push(ms);
+    return realAbortTimeout(10);
+  });
+  return requestedTimeouts;
+}
+
+function stalledFetchImplementation(
+  _input: RequestInfo | URL,
+  options?: RequestInit,
+) {
+  return new Promise<Response>((_resolve, reject) => {
+    const signal = options?.signal;
+    if (!signal) return;
+    const abort = () => reject(signal.reason);
+    if (signal.aborted) abort();
+    else signal.addEventListener("abort", abort, { once: true });
+  });
+}
+
 describe("ContentDetailView", () => {
   const fetchMock = vi.fn();
 
@@ -77,6 +101,7 @@ describe("ContentDetailView", () => {
 
   afterEach(() => {
     cleanup();
+    vi.restoreAllMocks();
     vi.unstubAllGlobals();
   });
 
@@ -87,6 +112,65 @@ describe("ContentDetailView", () => {
     expect(screen.getByText("Inside the space.")).toBeInTheDocument();
     expect(screen.getByText("3 imported")).toBeInTheDocument();
     expect(screen.getByText("This is the only imported version")).toBeInTheDocument();
+  });
+
+  it("bounds a stalled version search and restores a retryable error state", async () => {
+    const timeoutRequests = useShortAbortTimeout();
+    fetchMock.mockImplementation(stalledFetchImplementation);
+    render(<ContentDetailView detail={base} />);
+    fireEvent.click(
+      screen.getByRole("button", { name: "Link another version" }),
+    );
+    fireEvent.change(screen.getByPlaceholderText("Search imported content…"), {
+      target: { value: "studio" },
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Search" }));
+
+    await waitFor(() =>
+      expect(screen.getByRole("alert")).toHaveTextContent(/timeout/i),
+    );
+    expect(screen.getByRole("button", { name: "Search" })).toBeEnabled();
+    expect(timeoutRequests).toEqual([15_000]);
+    const options = fetchMock.mock.calls[0][1] as RequestInit;
+    expect(options.signal).toBeInstanceOf(AbortSignal);
+    expect(options.signal?.aborted).toBe(true);
+    expect(fetchMock.mock.calls[0][0]).toContain("/api/content?q=studio");
+  });
+
+  it("bounds a stalled version unlink and restores a retryable error state", async () => {
+    const timeoutRequests = useShortAbortTimeout();
+    fetchMock.mockImplementation(stalledFetchImplementation);
+    const groupedDetail: ContentDetail = {
+      ...base,
+      group_id: 4,
+      group: {
+        id: 4,
+        title: "Studio tour",
+        members: [
+          {
+            id: candidate.id,
+            external_id: candidate.external_id,
+            title: "Studio tour on IG",
+            platform: "instagram",
+          },
+        ],
+      },
+    };
+    render(<ContentDetailView detail={groupedDetail} />);
+
+    fireEvent.click(screen.getByRole("button", { name: "Unlink" }));
+
+    await waitFor(() =>
+      expect(screen.getByRole("alert")).toHaveTextContent(/timeout/i),
+    );
+    expect(screen.getByRole("button", { name: "Unlink" })).toBeEnabled();
+    expect(timeoutRequests).toEqual([15_000]);
+    expect(fetchMock.mock.calls[0][0]).toContain("/api/content/9/group");
+    const options = fetchMock.mock.calls[0][1] as RequestInit;
+    expect(options.method).toBe("POST");
+    expect(options.signal).toBeInstanceOf(AbortSignal);
+    expect(options.signal?.aborted).toBe(true);
   });
 
   it("links a version by creating a group through the API", async () => {

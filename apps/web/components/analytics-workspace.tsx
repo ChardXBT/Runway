@@ -21,6 +21,8 @@ import {
 import { isRunId, isSyncRunView } from "@/lib/guards";
 import type { AccountAnalytics, AccountView } from "@/lib/types";
 
+const SYNC_FETCH_TIMEOUT_MS = 15_000;
+
 const RANGES = ["7", "28", "90"] as const;
 
 const KPI_ORDER = [
@@ -210,7 +212,10 @@ export function AnalyticsWorkspace({
     try {
       const start = await fetch(
         `${API_URL}/api/platforms/accounts/${account.id}/sync`,
-        { method: "POST" },
+        {
+          method: "POST",
+          signal: AbortSignal.timeout(SYNC_FETCH_TIMEOUT_MS),
+        },
       );
       // The start endpoint answers 202 with only the new run's id; its
       // progress is read from the sync-run endpoint below.
@@ -229,7 +234,10 @@ export function AnalyticsWorkspace({
         if (poll.cancelled) return;
         const check = await fetch(
           `${API_URL}/api/platforms/sync-runs/${runId}`,
-          { cache: "no-store" },
+          {
+            cache: "no-store",
+            signal: AbortSignal.timeout(SYNC_FETCH_TIMEOUT_MS),
+          },
         );
         const updated = await readApiJson(check, {
           validate: isSyncRunView,

@@ -10,6 +10,8 @@ import {
 } from "@/lib/client-api";
 import { isRecord } from "@/lib/guards";
 
+const ANNOTATION_RECONCILE_TIMEOUT_MS = 15_000;
+
 type Annotation = {
   effective: {
     franchise?: string | null;
@@ -168,6 +170,7 @@ export function AnnotationEditor({ postId }: { postId: number }) {
     try {
       const response = await fetch(`${API_URL}/api/annotations/${postId}`, {
         cache: "no-store",
+        signal: AbortSignal.timeout(ANNOTATION_RECONCILE_TIMEOUT_MS),
       });
       const saved = await readApiJson(response, {
         validate: isAnnotation,
