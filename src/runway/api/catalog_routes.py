@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import UTC
 from typing import Any
 
 from fastapi import APIRouter, Header, HTTPException, Query
@@ -60,9 +61,15 @@ def build_catalog_router(database: Database, settings: Settings) -> APIRouter:
         encoded_size = sum(len(record.html.encode("utf-8")) for record in payload.records)
         if encoded_size > 4 * 1024 * 1024:
             raise HTTPException(status_code=413, detail="browser checkpoint exceeds 4 MiB")
+        records = [
+            record.model_copy(update={"observed_at": record.observed_at.astimezone(UTC)})
+            if record.observed_at.tzinfo is not None and record.observed_at.utcoffset() is not None
+            else record
+            for record in payload.records
+        ]
         try:
             return capture.append_dom_checkpoint(
-                payload.records,
+                records,
                 channel_url=payload.channel_url,
                 surface_card_count=payload.surface_card_count,
                 surface_tail_key=payload.surface_tail_key,
