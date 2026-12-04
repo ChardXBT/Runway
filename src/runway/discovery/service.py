@@ -51,12 +51,8 @@ from runway.discovery.safety import is_known_adult_result
 from runway.discovery.schemas import ImageSearchResult
 from runway.domain.enums import MediaKind, RunStatus
 from runway.media.download import download_image
-from runway.media.service import (
-    content_addressed_copy,
-    create_square_preview,
-    ensure_fixture_images,
-    inspect_image,
-)
+from runway.media.preview_assets import ensure_square_preview_asset
+from runway.media.service import content_addressed_copy, ensure_fixture_images, inspect_image
 from runway.ranking.diversity import assign_diversity_fields
 from runway.ranking.duplicates import DuplicateDetector
 from runway.ranking.service import CandidateRanker, ranking_weights_json
@@ -563,47 +559,17 @@ class DiscoveryService:
 
             preview_asset_id = None
             if ranking.hard_rejection_reason is None:
-                preview_path = (
-                    self.settings.resolved_data_dir
-                    / "media"
-                    / "previews"
-                    / f"{features.sha256}-square.jpg"
+                preview = ensure_square_preview_asset(
+                    session,
+                    self.settings,
+                    source_asset=asset,
+                    source_sha256=features.sha256,
+                    filename_suffix="-square",
+                    original_url=result.direct_image_url,
+                    source_page_url=result.source_page_url,
+                    source_domain=result.source_domain,
+                    rights_status=result.rights_status,
                 )
-                create_square_preview(
-                    self.settings.resolved_data_dir / asset.local_path, preview_path
-                )
-                preview_features = inspect_image(preview_path)
-                preview = session.scalar(
-                    select(MediaAsset).where(MediaAsset.sha256 == preview_features.sha256).limit(1)
-                )
-                if preview is None:
-                    preview = MediaAsset(
-                        kind=MediaKind.PREVIEW.value,
-                        local_path=preview_path.relative_to(
-                            self.settings.resolved_data_dir
-                        ).as_posix(),
-                        original_url=result.direct_image_url,
-                        source_page_url=result.source_page_url,
-                        source_domain=result.source_domain,
-                        original_filename=preview_path.name,
-                        mime_type=preview_features.mime_type,
-                        width=preview_features.width,
-                        height=preview_features.height,
-                        file_size=preview_features.file_size,
-                        sha256=preview_features.sha256,
-                        perceptual_hash=preview_features.perceptual_hash,
-                        crop_resistant_hash=preview_features.crop_resistant_hash,
-                        embedding_model=preview_features.embedding_model,
-                        embedding_vector=preview_features.embedding_bytes(),
-                        blur_score=preview_features.blur_score,
-                        quality_metrics_json=json.dumps(
-                            preview_features.quality_metrics, sort_keys=True
-                        ),
-                        downloaded_at=datetime.now(UTC),
-                        rights_status=result.rights_status,
-                    )
-                    session.add(preview)
-                    session.flush()
                 preview_asset_id = preview.id
 
             candidate = CandidateImage(

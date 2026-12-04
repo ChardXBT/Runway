@@ -41,11 +41,8 @@ from runway.intelligence.agent_harness import (
 )
 from runway.intelligence.embeddings import ActiveRepresentationResolver, cosine
 from runway.intelligence.policies import ChannelPolicyService
-from runway.media.service import (
-    content_addressed_copy,
-    create_square_preview,
-    inspect_image,
-)
+from runway.media.preview_assets import ensure_square_preview_asset
+from runway.media.service import content_addressed_copy, inspect_image
 from runway.ranking.duplicates import DuplicateDetector
 from runway.ranking.service import CandidateRanker
 
@@ -397,49 +394,17 @@ class ImageGenerationService:
                 session.flush()
             preview_id = None
             if ranking.hard_rejection_reason is None:
-                preview_path = (
-                    self.settings.resolved_data_dir
-                    / "media"
-                    / "previews"
-                    / f"{features.sha256}-generated-square.jpg"
+                preview = ensure_square_preview_asset(
+                    session,
+                    self.settings,
+                    source_asset=asset,
+                    source_sha256=features.sha256,
+                    filename_suffix="-generated-square",
+                    original_url=asset.original_url,
+                    source_page_url=None,
+                    source_domain="runway.local",
+                    rights_status="creator_owned",
                 )
-                create_square_preview(
-                    self.settings.resolved_data_dir / asset.local_path,
-                    preview_path,
-                )
-                preview_features = inspect_image(preview_path)
-                preview = session.scalar(
-                    select(MediaAsset).where(MediaAsset.sha256 == preview_features.sha256).limit(1)
-                )
-                if preview is None:
-                    preview = MediaAsset(
-                        kind="preview",
-                        local_path=preview_path.relative_to(
-                            self.settings.resolved_data_dir
-                        ).as_posix(),
-                        original_url=asset.original_url,
-                        source_page_url=None,
-                        source_domain="runway.local",
-                        original_filename=preview_path.name,
-                        mime_type=preview_features.mime_type,
-                        width=preview_features.width,
-                        height=preview_features.height,
-                        file_size=preview_features.file_size,
-                        sha256=preview_features.sha256,
-                        perceptual_hash=preview_features.perceptual_hash,
-                        crop_resistant_hash=preview_features.crop_resistant_hash,
-                        embedding_model=preview_features.embedding_model,
-                        embedding_vector=preview_features.embedding_bytes(),
-                        blur_score=preview_features.blur_score,
-                        quality_metrics_json=json.dumps(
-                            preview_features.quality_metrics,
-                            sort_keys=True,
-                        ),
-                        downloaded_at=datetime.now(UTC),
-                        rights_status="creator_owned",
-                    )
-                    session.add(preview)
-                    session.flush()
                 preview_id = preview.id
             candidate = CandidateImage(
                 search_run_id=search_run_id,
