@@ -613,10 +613,12 @@ async def _scheduled_proposal(database: Database, settings: Settings) -> int:
     return proposal_id
 
 
-async def _scheduled_proposal_pair(
+async def _scheduled_proposal_batch(
     database: Database,
     settings: Settings,
-) -> tuple[int, int]:
+    *,
+    count: int,
+) -> tuple[int, ...]:
     CaptureService(database, settings).run_fixture()
     await AnalysisService(database, settings).analyze_history()
     await StyleProfileService(database, settings).build()
@@ -624,16 +626,24 @@ async def _scheduled_proposal_pair(
     local_today = datetime.now(ZoneInfo(settings.timezone)).date()
     proposals = ProposalService(database, settings)
     generated = await proposals.generate_batch(
-        days=2,
+        days=count,
         start_date=local_today + timedelta(days=2),
     )
     proposal_ids = tuple(int(value) for value in generated["proposal_ids"])
-    assert len(proposal_ids) == 2
+    assert len(proposal_ids) == count
     publisher = InternalPublisher(database, settings)
     for proposal_id in proposal_ids:
         proposals.approve(proposal_id)
         await publisher.schedule_post(proposal_id)
     return proposal_ids
+
+
+async def _scheduled_proposal_pair(
+    database: Database,
+    settings: Settings,
+) -> tuple[int, int]:
+    proposal_ids = await _scheduled_proposal_batch(database, settings, count=2)
+    return proposal_ids[0], proposal_ids[1]
 
 
 @pytest.mark.asyncio
@@ -4710,3 +4720,268 @@ async def test_manual_verification_requires_submitted_attempt_lineage(
     with pytest.raises(ValueError, match="no publish attempt lineage"):
         await publisher.verify_scheduled_post(proposal_id)
     assert adapter.verify_calls == []
+
+
+class _ProjectionAdapter(FakeYouTubeAdapter):
+    """Fake publisher adapter with explicit pre-send failure and partial-receipt cases."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.fail_before_send_once: set[int] = set()
+        self.unverified_receipts: set[int] = set()
+        self._already_failed: set[int] = set()
+
+    async def schedule(self, post: PreparedPost) -> BrowserScheduleReceipt:
+        if (
+            post.proposal_id in self.fail_before_send_once
+            and post.proposal_id not in self._already_failed
+        ):
+            self._already_failed.add(post.proposal_id)
+            raise RuntimeError("fixture browser failure before any external send")
+        self.schedule_calls.append(post)
+        if post.proposal_id in self.unverified_receipts:
+            return BrowserScheduleReceipt(
+                submitted=True,
+                verified=False,
+                detail="Fixture submission may have succeeded; verification was inconclusive.",
+            )
+        return self.schedule_receipt
+
+
+def _abstract_attempt_projection(attempt: PublishAttempt) -> str:
+    status = attempt_status_of(attempt)
+    if status in {
+        PublishAttemptStatus.PREPARED,
+        PublishAttemptStatus.QUEUED,
+        PublishAttemptStatus.BLOCKED_SESSION,
+    }:
+        return "queued"
+    if status is PublishAttemptStatus.SUBMITTING:
+        return "processing"
+    if status in {
+        PublishAttemptStatus.VERIFIED,
+        PublishAttemptStatus.FAILED_BEFORE_SUBMISSION,
+        PublishAttemptStatus.EXPIRED,
+        PublishAttemptStatus.INVALIDATED,
+        PublishAttemptStatus.SUPERSEDED,
+    }:
+        return "complete"
+    if status in {
+        PublishAttemptStatus.SUBMITTED_UNVERIFIED,
+        PublishAttemptStatus.UNKNOWN,
+    }:
+        return "stale"
+    raise AssertionError(f"unmapped publish attempt state: {status}")
+
+
+def _attempt_projection(
+    database: Database,
+    proposal_id: int,
+) -> list[dict[str, object]]:
+    with database.session() as session:
+        rows = session.scalars(
+            select(PublishAttempt)
+            .where(PublishAttempt.proposal_id == proposal_id)
+            .order_by(PublishAttempt.id)
+        ).all()
+        return [
+            {
+                "id": row.id,
+                "status": attempt_status_of(row).value,
+                "projection": _abstract_attempt_projection(row),
+            }
+            for row in rows
+        ]
+
+
+def _assert_generation_projection_is_closed(projection: list[dict[str, object]]) -> None:
+    active_positions = [
+        index
+        for index, generation in enumerate(projection)
+        if generation["projection"] in {"queued", "processing"}
+    ]
+    assert active_positions in ([], [len(projection) - 1])
+    for generation in projection[:-1]:
+        assert not (
+            generation["projection"] == "stale"
+            or generation["status"]
+            in {
+                PublishAttemptStatus.VERIFIED.value,
+                PublishAttemptStatus.SUBMITTED_UNVERIFIED.value,
+                PublishAttemptStatus.UNKNOWN.value,
+            }
+        ), f"generation {generation['id']} has a successor after an uncertain/external result"
+
+
+@pytest.mark.asyncio
+async def test_offline_projection_covers_retry_partial_and_stale_job_generations(
+    database: Database,
+    settings: Settings,
+) -> None:
+    (
+        verified_proposal,
+        ordinary_retry_proposal,
+        partial_receipt_proposal,
+        stale_recovery_proposal,
+        blocked_session_proposal,
+    ) = await _scheduled_proposal_batch(database, settings, count=5)
+    adapter = _ProjectionAdapter()
+    adapter.fail_before_send_once.add(ordinary_retry_proposal)
+    adapter.unverified_receipts.add(partial_receipt_proposal)
+    publisher = YouTubeBrowserPublisher(database, _authorized_settings(settings), adapter)
+
+    # A repeated queue request is idempotent on the same queued generation, and
+    # a verified receipt completes that generation without a successor.
+    first = publisher.queue_attempt(verified_proposal)
+    duplicate = publisher.queue_attempt(verified_proposal)
+    assert duplicate["id"] == first["id"]
+    assert _attempt_projection(database, verified_proposal)[0]["projection"] == "queued"
+    verified_result = await publisher.process_queued_attempt(int(first["id"]))
+    assert verified_result.status == "externally_scheduled"
+
+    # A definite adapter failure before the external send is the ordinary
+    # retryable case: the successor is a new generation, never an overlapping one.
+    failed = publisher.queue_attempt(ordinary_retry_proposal)
+    with pytest.raises(RuntimeError, match="before any external send"):
+        await publisher.process_queued_attempt(int(failed["id"]))
+    assert publisher.attempt_status(int(failed["id"]))["status"] == ("failed_before_submission")
+    retried = publisher.queue_attempt(
+        ordinary_retry_proposal,
+        trigger="human_retry_after_failed_before_submission",
+    )
+    assert int(retried["id"]) != int(failed["id"])
+    retry_result = await publisher.process_queued_attempt(int(retried["id"]))
+    assert retry_result.status == "externally_scheduled"
+
+    # A partial receipt (`submitted` but not verified) closes ordinary retry:
+    # only the read-only verification path may resolve the uncertain result.
+    partial = publisher.queue_attempt(partial_receipt_proposal)
+    partial_result = await publisher.process_queued_attempt(int(partial["id"]))
+    assert partial_result.status == "publish_unverified"
+    assert publisher.attempt_status(int(partial["id"]))["status"] == "submitted_unverified"
+    with pytest.raises(ValueError, match="internally scheduled proposal"):
+        publisher.queue_attempt(partial_receipt_proposal)
+    verification = await publisher.verify_scheduled_post(partial_receipt_proposal)
+    assert verification.status == "externally_scheduled"
+
+    # A crashed processing generation is recovered as uncertain and likewise
+    # cannot be silently re-queued, even though it never reached the fake adapter.
+    stale = publisher.queue_attempt(stale_recovery_proposal)
+    _simulate_crash_mid_submit(database, int(stale["id"]), stale_recovery_proposal)
+    stale_snapshot = PublisherQueueCoordinator(publisher).status()
+    assert stale_snapshot["queued"] == 0
+    assert publisher.attempt_status(int(stale["id"]))["status"] == "submitted_unverified"
+    with pytest.raises(ValueError, match="internally scheduled proposal"):
+        publisher.queue_attempt(stale_recovery_proposal)
+
+    # Session blockage is a pre-send pause of the same queued generation. Resume
+    # does not create a successor; successful completion rewrites that same row.
+    adapter.session_valid = False
+    adapter.session_detail = "Sign in to the Qlob Editor account."
+    blocked = publisher.queue_attempt(blocked_session_proposal)
+    with pytest.raises(ValueError, match="Sign in"):
+        await publisher.process_queued_attempt(int(blocked["id"]))
+    assert publisher.attempt_status(int(blocked["id"]))["status"] == "blocked_session"
+    repeated = publisher.queue_attempt(blocked_session_proposal)
+    assert repeated["id"] == blocked["id"]
+    adapter.session_valid = True
+    assert publisher.requeue_blocked_session_attempts() == 1
+    blocked_result = await publisher.process_queued_attempt(int(blocked["id"]))
+    assert blocked_result.status == "externally_scheduled"
+
+    projections = {
+        proposal_id: _attempt_projection(database, proposal_id)
+        for proposal_id in (
+            verified_proposal,
+            ordinary_retry_proposal,
+            partial_receipt_proposal,
+            stale_recovery_proposal,
+            blocked_session_proposal,
+        )
+    }
+    for projection in projections.values():
+        _assert_generation_projection_is_closed(projection)
+
+    assert [row["status"] for row in projections[verified_proposal]] == ["verified"]
+    assert [row["status"] for row in projections[ordinary_retry_proposal]] == [
+        "failed_before_submission",
+        "verified",
+    ]
+    assert [row["status"] for row in projections[partial_receipt_proposal]] == [
+        "submitted_unverified"
+    ]
+    assert [row["status"] for row in projections[stale_recovery_proposal]] == [
+        "submitted_unverified"
+    ]
+    assert [row["status"] for row in projections[blocked_session_proposal]] == ["verified"]
+
+    send_counts: dict[int, int] = {}
+    for post in adapter.schedule_calls:
+        send_counts[post.proposal_id] = send_counts.get(post.proposal_id, 0) + 1
+    assert send_counts == {
+        verified_proposal: 1,
+        ordinary_retry_proposal: 1,
+        partial_receipt_proposal: 1,
+        blocked_session_proposal: 1,
+    }
+    assert [post.proposal_id for post in adapter.verify_calls] == [partial_receipt_proposal]
+
+
+@pytest.mark.asyncio
+async def test_lineup_retry_api_entrypoint_creates_one_successor_generation_offline(
+    database: Database,
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    proposal_id = await _scheduled_proposal(database, settings)
+    authorized = _authorized_settings(settings)
+    initial_adapter = _ProjectionAdapter()
+    initial_adapter.fail_before_send_once.add(proposal_id)
+    initial_publisher = YouTubeBrowserPublisher(database, authorized, initial_adapter)
+    initial = initial_publisher.queue_attempt(proposal_id)
+    with pytest.raises(RuntimeError, match="before any external send"):
+        await initial_publisher.process_queued_attempt(int(initial["id"]))
+    assert initial_adapter.schedule_calls == []
+
+    api_adapter = FakeYouTubeAdapter()
+
+    async def fake_validate_session(
+        _adapter: PlaywrightYouTubeAdapter,
+    ) -> PublisherSessionStatus:
+        return await api_adapter.validate_session()
+
+    async def fake_schedule(
+        _adapter: PlaywrightYouTubeAdapter,
+        post: PreparedPost,
+    ) -> BrowserScheduleReceipt:
+        return await api_adapter.schedule(post)
+
+    monkeypatch.setattr(PlaywrightYouTubeAdapter, "validate_session", fake_validate_session)
+    monkeypatch.setattr(PlaywrightYouTubeAdapter, "schedule", fake_schedule)
+    application = FastAPI()
+    application.include_router(build_proposal_router(database, authorized))
+    with TestClient(application, base_url="http://127.0.0.1:8000") as client:
+        response = client.post(f"/api/lineup/{proposal_id}/retry")
+
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    retry_attempt = payload["publisher_queue"]["attempt"]
+    retry_attempt_id = int(retry_attempt["id"])
+    assert retry_attempt_id != int(initial["id"])
+
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        if initial_publisher.attempt_status(retry_attempt_id)["status"] == "verified":
+            break
+        await asyncio.sleep(0.01)
+    else:
+        pytest.fail("API-retried publish attempt did not settle through the offline queue")
+
+    assert [post.proposal_id for post in api_adapter.schedule_calls] == [proposal_id]
+    assert len(api_adapter.schedule_calls) == 1
+    projection = _attempt_projection(database, proposal_id)
+    _assert_generation_projection_is_closed(projection)
+    assert [(row["id"], row["status"]) for row in projection] == [
+        (int(initial["id"]), "failed_before_submission"),
+        (retry_attempt_id, "verified"),
+    ]
