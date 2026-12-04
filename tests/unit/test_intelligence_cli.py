@@ -149,3 +149,235 @@ def test_intelligence_doctor_returns_nonzero_for_critical_findings(
     payload = _json_output(result.output)
     assert payload["status"] == "failed"
     assert payload["counts"]["critical"] >= 1
+
+
+def _patch_backfill(monkeypatch: pytest.MonkeyPatch, behavior):
+    from runway.intelligence.representation_sets import RepresentationSetService
+
+    calls = {"count": 0}
+
+    def fake_backfill(self, representation_set_id: int, *, batch_size: int = 100):
+        calls["count"] += 1
+        return behavior(calls["count"])
+
+    monkeypatch.setattr(RepresentationSetService, "backfill", fake_backfill)
+    return calls
+
+
+def test_representations_until_complete_bounds_zero_progress_retries(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    _configure_data_dir(monkeypatch, tmp_path / "poisoned-backfill")
+
+    def poisoned(call: int) -> dict[str, object]:
+        if call > 5:
+            raise AssertionError("unbounded poisoned retry loop")
+        return {
+            "complete": 0,
+            "expected": 1,
+            "failed": 1,
+            "batch_attempted": 1,
+            "batch_completed": 0,
+            "batch_failed": 1,
+        }
+
+    calls = _patch_backfill(monkeypatch, poisoned)
+    result = CliRunner().invoke(
+        app,
+        ["intelligence", "representations", "backfill", "--set-id", "1", "--until-complete"],
+    )
+    assert result.exit_code == 1
+    assert calls["count"] == 3
+    assert _json_output(result.output)["failed"] == 1
+
+
+def test_representations_until_complete_preserves_transient_retries(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    _configure_data_dir(monkeypatch, tmp_path / "transient-backfill")
+
+    def transient(call: int) -> dict[str, object]:
+        if call < 3:
+            return {
+                "complete": 0,
+                "expected": 1,
+                "failed": 1,
+                "batch_attempted": 1,
+                "batch_completed": 0,
+                "batch_failed": 1,
+            }
+        return {
+            "complete": 1,
+            "expected": 1,
+            "failed": 0,
+            "batch_attempted": 1,
+            "batch_completed": 1,
+            "batch_failed": 0,
+        }
+
+    calls = _patch_backfill(monkeypatch, transient)
+    result = CliRunner().invoke(
+        app,
+        ["intelligence", "representations", "backfill", "--set-id", "1", "--until-complete"],
+    )
+    assert result.exit_code == 0, result.output
+    assert calls["count"] == 3
+    assert _json_output(result.output)["complete"] == 1
+
+
+def test_representations_until_complete_resets_zero_progress_after_mixed_batch(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    _configure_data_dir(monkeypatch, tmp_path / "mixed-backfill")
+
+    def mixed(call: int) -> dict[str, object]:
+        if call == 1:
+            return {
+                "complete": 1,
+                "expected": 2,
+                "failed": 1,
+                "batch_attempted": 2,
+                "batch_completed": 1,
+                "batch_failed": 1,
+            }
+        return {
+            "complete": 1,
+            "expected": 2,
+            "failed": 1,
+            "batch_attempted": 1,
+            "batch_completed": 0,
+            "batch_failed": 1,
+        }
+
+    calls = _patch_backfill(monkeypatch, mixed)
+    result = CliRunner().invoke(
+        app,
+        ["intelligence", "representations", "backfill", "--set-id", "1", "--until-complete"],
+    )
+    assert result.exit_code == 1
+    assert calls["count"] == 4
+
+
+def test_representations_until_complete_can_retry_after_repair(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    _configure_data_dir(monkeypatch, tmp_path / "repair-backfill")
+    state = {"repaired": False}
+
+    def repairable(call: int) -> dict[str, object]:
+        if not state["repaired"]:
+            return {
+                "complete": 0,
+                "expected": 1,
+                "failed": 1,
+                "batch_attempted": 1,
+                "batch_completed": 0,
+                "batch_failed": 1,
+            }
+        return {
+            "complete": 1,
+            "expected": 1,
+            "failed": 0,
+            "batch_attempted": 1,
+            "batch_completed": 1,
+            "batch_failed": 0,
+        }
+
+    calls = _patch_backfill(monkeypatch, repairable)
+    runner = CliRunner()
+    command = ["intelligence", "representations", "backfill", "--set-id", "1", "--until-complete"]
+    assert runner.invoke(app, command).exit_code == 1
+    assert calls["count"] == 3
+    state["repaired"] = True
+    repaired = runner.invoke(app, command)
+    assert repaired.exit_code == 0, repaired.output
+    assert _json_output(repaired.output)["complete"] == 1
+
+
+def test_representations_until_complete_empty_batch_stops_cleanly(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    _configure_data_dir(monkeypatch, tmp_path / "empty-backfill")
+
+    def empty(call: int) -> dict[str, object]:
+        return {
+            "complete": 0,
+            "expected": 0,
+            "failed": 0,
+            "batch_attempted": 0,
+            "batch_completed": 0,
+            "batch_failed": 0,
+        }
+
+    calls = _patch_backfill(monkeypatch, empty)
+    result = CliRunner().invoke(
+        app,
+        ["intelligence", "representations", "backfill", "--set-id", "1", "--until-complete"],
+    )
+    assert result.exit_code == 0, result.output
+    assert calls["count"] == 1
+
+
+def test_representations_until_complete_incomplete_without_failure_is_nonzero(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    _configure_data_dir(monkeypatch, tmp_path / "leased-backfill")
+
+    def leased(call: int) -> dict[str, object]:
+        return {
+            "complete": 0,
+            "expected": 1,
+            "failed": 0,
+            "batch_attempted": 0,
+            "batch_completed": 0,
+            "batch_failed": 0,
+        }
+
+    calls = _patch_backfill(monkeypatch, leased)
+    result = CliRunner().invoke(
+        app,
+        ["intelligence", "representations", "backfill", "--set-id", "1", "--until-complete"],
+    )
+    assert result.exit_code == 1
+    assert calls["count"] == 1
+
+
+@pytest.mark.parametrize("bound", [0, 101])
+def test_representations_until_complete_zero_progress_bound_is_validated(bound: int) -> None:
+    result = CliRunner().invoke(
+        app,
+        [
+            "intelligence",
+            "representations",
+            "backfill",
+            "--set-id",
+            "1",
+            "--until-complete",
+            "--max-zero-progress-batches",
+            str(bound),
+        ],
+    )
+    assert result.exit_code == 2
+
+
+@pytest.mark.parametrize("batch_size", [0, 10001])
+def test_representations_backfill_batch_size_bounds_are_rejected(batch_size: int) -> None:
+    result = CliRunner().invoke(
+        app,
+        [
+            "intelligence",
+            "representations",
+            "backfill",
+            "--set-id",
+            "1",
+            "--batch-size",
+            str(batch_size),
+        ],
+    )
+    assert result.exit_code == 2
