@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from runway.intelligence import atomic_export
 from runway.intelligence.atomic_export import write_text_atomically
 
 
@@ -135,6 +136,57 @@ def test_export_fsync_failure_preserves_final_path_and_cleans_temporary(
     assert output.read_text(encoding="utf-8") == "complete prior export\n"
     temporary_leftovers = [path for path in tmp_path.iterdir() if path != output and path.is_file()]
     assert temporary_leftovers == []
+
+
+def test_temp_cleanup_failure_keeps_the_original_write_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    output = tmp_path / "review.json"
+    output.write_text("previous complete export\n", encoding="utf-8")
+    primary = OSError("simulated write failure")
+    real_unlink = Path.unlink
+
+    def fail_fsync(descriptor: int) -> None:
+        raise primary
+
+    def fail_temp_unlink(path: Path, missing_ok: bool = False) -> None:
+        if path.parent == tmp_path and path.name.startswith("reviewer-export-"):
+            raise PermissionError("simulated cleanup lock")
+        real_unlink(path, missing_ok=missing_ok)
+
+    monkeypatch.setattr(os, "fsync", fail_fsync)
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "unlink", fail_temp_unlink)
+        with pytest.raises(OSError) as caught:
+            write_text_atomically(output, "new export\n", temporary_prefix="reviewer-export-")
+
+    assert caught.value is primary
+    assert caught.value.__notes__ == ["Could not remove the temporary export file."]
+    assert output.read_text(encoding="utf-8") == "previous complete export\n"
+    for leftover in tmp_path.glob("reviewer-export-*.tmp"):
+        leftover.unlink()
+
+
+def test_directory_sync_failure_reports_file_was_already_replaced(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    output = tmp_path / "review.json"
+    output.write_text("previous complete export\n", encoding="utf-8")
+
+    def fail_directory_sync(path: Path) -> None:
+        raise OSError("simulated directory sync failure")
+
+    monkeypatch.setattr(atomic_export, "_fsync_directory", fail_directory_sync)
+    with pytest.raises(OSError, match="simulated directory sync failure") as caught:
+        write_text_atomically(output, "new complete export\n", temporary_prefix="reviewer-export-")
+
+    assert caught.value.__notes__ == [
+        "The export was replaced; directory durability could not be confirmed."
+    ]
+    assert output.read_text(encoding="utf-8") == "new complete export\n"
+    assert list(tmp_path.iterdir()) == [output]
 
 
 def test_export_replaces_corrupt_unicode_output_with_empty_content(tmp_path: Path) -> None:

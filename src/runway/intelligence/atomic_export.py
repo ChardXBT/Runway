@@ -39,7 +39,7 @@ def _replace_with_retry(source: Path, destination: Path) -> None:
 
 
 def write_text_atomically(destination: Path, content: str, *, temporary_prefix: str) -> None:
-    """Write text through a sibling temporary file and atomically rename it."""
+    """Replace a file atomically; a later directory sync error does not undo the replace."""
     destination.parent.mkdir(parents=True, exist_ok=True)
     descriptor, temporary_name = tempfile.mkstemp(
         dir=destination.parent,
@@ -50,15 +50,33 @@ def write_text_atomically(destination: Path, content: str, *, temporary_prefix: 
     try:
         try:
             handle = os.fdopen(descriptor, "w", encoding="utf-8")
-        except BaseException:
-            os.close(descriptor)
+        except BaseException as exc:
+            try:
+                os.close(descriptor)
+            except OSError:
+                exc.add_note("Could not close the temporary export descriptor.")
             raise
-        with handle:
+        try:
             handle.write(content)
             handle.flush()
             os.fsync(handle.fileno())
+        except BaseException as exc:
+            try:
+                handle.close()
+            except OSError:
+                exc.add_note("Could not close the temporary export file.")
+            raise
+        else:
+            handle.close()
         _replace_with_retry(temporary, destination)
-    except BaseException:
-        temporary.unlink(missing_ok=True)
+    except BaseException as exc:
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            exc.add_note("Could not remove the temporary export file.")
         raise
-    _fsync_directory(destination.parent)
+    try:
+        _fsync_directory(destination.parent)
+    except OSError as exc:
+        exc.add_note("The export was replaced; directory durability could not be confirmed.")
+        raise

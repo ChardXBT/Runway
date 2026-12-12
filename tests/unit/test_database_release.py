@@ -143,9 +143,12 @@ def test_private_database_release_manifest_is_written_atomically_and_byte_compat
     assert temporary.name.startswith("runway-database-manifest-")
     assert temporary.suffix == ".tmp"
     assert not temporary.exists()
-    assert manifest_path.read_text(encoding="utf-8") == (
-        json.dumps(manifest, indent=2, sort_keys=True) + "\n"
+    legacy_manifest = tmp_path / "legacy-manifest.json"
+    legacy_manifest.write_text(
+        json.dumps(manifest, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
     )
+    assert manifest_path.read_bytes() == legacy_manifest.read_bytes()
 
 
 def test_private_database_release_rejects_tampered_media_archive(tmp_path: Path) -> None:
@@ -209,3 +212,56 @@ def test_private_database_release_preflights_restore_conflicts(tmp_path: Path) -
 
     assert not (restored / "runway.db").exists()
     assert conflict.read_bytes() == b"keep-me"
+
+
+def test_interrupted_manifest_sync_preserves_previous_manifest(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    data_root, database = _release_fixture(tmp_path)
+    release = tmp_path / "release"
+    manifest_path = release / MANIFEST_NAME
+    create_release(
+        source_database=database,
+        data_root=data_root,
+        output_directory=release,
+        commit_sha="a" * 40,
+        branch="main",
+    )
+    old_manifest = manifest_path.read_bytes()
+
+    def fail_sync(descriptor: int) -> None:
+        raise OSError("interrupted manifest sync")
+
+    monkeypatch.setattr(os, "fsync", fail_sync)
+    with pytest.raises(OSError, match="interrupted manifest sync"):
+        create_release(
+            source_database=database,
+            data_root=data_root,
+            output_directory=release,
+            commit_sha="b" * 40,
+            branch="main",
+        )
+
+    assert manifest_path.read_bytes() == old_manifest
+    assert not list(release.glob("runway-database-manifest-*.tmp"))
+
+
+def test_verify_rejects_truncated_manifest_without_creating_restore(
+    tmp_path: Path,
+) -> None:
+    release = tmp_path / "release"
+    release.mkdir()
+    manifest_path = release / MANIFEST_NAME
+    manifest_path.write_text('{"format_version":', encoding="utf-8")
+    restore = tmp_path / "restore"
+
+    with pytest.raises(json.JSONDecodeError):
+        verify_release(
+            manifest_path=manifest_path,
+            database_archive=release / DATABASE_ARCHIVE_NAME,
+            media_archive=release / MEDIA_ARCHIVE_NAME,
+            output_directory=restore,
+        )
+
+    assert not restore.exists()
