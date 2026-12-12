@@ -110,13 +110,31 @@ def test_export_fsyncs_file_before_replace_and_directory_after(
 
     monkeypatch.setattr(os, "fsync", recording_fsync)
     monkeypatch.setattr(os, "replace", recording_replace)
-    write_text_atomically(output, '{"complete": true}\n', temporary_prefix="reviewer-export-")
+    write_text_atomically(
+        output,
+        '{"complete": true}\n',
+        temporary_prefix="reviewer-export-",
+        sync_directory=True,
+    )
 
     replace_index = events.index("replace")
     assert "fsync" in events[:replace_index]
     if sys.platform != "win32":
         assert "fsync" in events[replace_index + 1 :]
     assert output.read_text(encoding="utf-8") == '{"complete": true}\n'
+
+
+def test_existing_exports_do_not_depend_on_directory_sync(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fail_directory_sync(path: Path) -> None:
+        raise OSError("filesystem does not support directory sync")
+
+    monkeypatch.setattr(atomic_export, "_fsync_directory", fail_directory_sync)
+    output = tmp_path / "review.json"
+    write_text_atomically(output, "complete export", temporary_prefix="reviewer-export-")
+    assert output.read_text(encoding="utf-8") == "complete export"
 
 
 def test_export_fsync_failure_preserves_final_path_and_cleans_temporary(
@@ -180,7 +198,12 @@ def test_directory_sync_failure_reports_file_was_already_replaced(
 
     monkeypatch.setattr(atomic_export, "_fsync_directory", fail_directory_sync)
     with pytest.raises(OSError, match="simulated directory sync failure") as caught:
-        write_text_atomically(output, "new complete export\n", temporary_prefix="reviewer-export-")
+        write_text_atomically(
+            output,
+            "new complete export\n",
+            temporary_prefix="reviewer-export-",
+            sync_directory=True,
+        )
 
     assert caught.value.__notes__ == [
         "The export was replaced; directory durability could not be confirmed."

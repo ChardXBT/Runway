@@ -38,8 +38,17 @@ def _replace_with_retry(source: Path, destination: Path) -> None:
             time.sleep(_REPLACE_RETRY_BASE_DELAY_SECONDS * (2**attempt))
 
 
-def write_text_atomically(destination: Path, content: str, *, temporary_prefix: str) -> None:
-    """Replace a file atomically; a later directory sync error does not undo the replace."""
+def write_text_atomically(
+    destination: Path,
+    content: str,
+    *,
+    temporary_prefix: str,
+    sync_directory: bool = False,
+) -> None:
+    """Replace a file atomically and optionally sync its parent where supported.
+
+    A parent sync error does not undo a completed replacement.
+    """
     destination.parent.mkdir(parents=True, exist_ok=True)
     descriptor, temporary_name = tempfile.mkstemp(
         dir=destination.parent,
@@ -75,8 +84,9 @@ def write_text_atomically(destination: Path, content: str, *, temporary_prefix: 
         except OSError:
             exc.add_note("Could not remove the temporary export file.")
         raise
-    try:
-        _fsync_directory(destination.parent)
-    except OSError as exc:
-        exc.add_note("The export was replaced; directory durability could not be confirmed.")
-        raise
+    if sync_directory:
+        try:
+            _fsync_directory(destination.parent)
+        except OSError as exc:
+            exc.add_note("The export was replaced; directory durability could not be confirmed.")
+            raise
