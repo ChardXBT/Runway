@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from typing import Any, TextIO, cast
 
 import pytest
+
 from runway.analysis.runtime import AgentRuntime
 from runway.config import Settings
 from runway.db.base import Database
