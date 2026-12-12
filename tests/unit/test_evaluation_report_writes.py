@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import threading
+import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -14,27 +16,13 @@ from runway.evaluation.reports import write_json, write_markdown
 
 
 class InterruptedWriter:
-    """``os.fdopen`` stand-in that stores a partial file and then fails."""
-
     def __init__(self, descriptor: int) -> None:
         self.descriptor = descriptor
         self.closed = False
 
-    def __enter__(self) -> InterruptedWriter:
-        return self
-
-    def __exit__(self, *args: object) -> None:
-        self.close()
-
     def write(self, content: str) -> int:
         os.write(self.descriptor, content.encode("utf-8")[:8])
         raise OSError("simulated write interruption")
-
-    def flush(self) -> None:
-        return None
-
-    def fileno(self) -> int:
-        return self.descriptor
 
     def close(self) -> None:
         if not self.closed:
@@ -42,173 +30,153 @@ class InterruptedWriter:
             self.closed = True
 
 
-def _write_state_json(destination: Path) -> None:
-    write_json(
-        destination,
-        {"state": "complete", "nested": {"values": [1, 2, 3]}, "note": "café"},
+def payload(index: int) -> dict[str, object]:
+    return {
+        "iteration": index,
+        "note": "café",
+        "options": {"zeta": False, "alpha": "x" * 4096},
+        "generic": Path("synthetic.bin"),
+    }
+
+
+def challenger(path: Path, data: dict[str, object]) -> Path:
+    return NeuralChallengerEvaluator.write_report(data, path)
+
+
+def markdown(path: Path, data: dict[str, object]) -> Path:
+    return write_markdown(path, "Synthetic evaluation", data)
+
+
+ReportWriter = Callable[[Path, dict[str, object]], Path]
+WRITERS: tuple[ReportWriter, ...] = (write_json, markdown, challenger)
+
+
+def legacy_content(writer: ReportWriter, index: int) -> str:
+    data = payload(index)
+    if writer is not markdown:
+        return json.dumps(data, indent=2, sort_keys=True, default=str) + "\n"
+    fence = chr(96) * 3
+    options = json.dumps(data["options"], indent=2, sort_keys=True, default=str)
+    return (
+        f"# Synthetic evaluation\n\n- **Iteration:** {index}\n\n- **Note:** café\n\n"
+        f"## Options\n\n{fence}json\n{options}\n{fence}\n\n- **Generic:** synthetic.bin\n"
     )
 
 
-def _write_state_markdown(destination: Path) -> None:
-    write_markdown(
-        destination,
-        "Evaluation Report",
-        {"state": "complete", "count": 3},
-    )
-
-
-def _write_challenger_report(destination: Path) -> None:
-    NeuralChallengerEvaluator.write_report(
-        {"evaluation_version": "runway-test-v1", "case_count": 3},
-        destination,
-    )
-
-
-ReportWriter = Callable[[Path], None]
-
-
-@pytest.mark.parametrize(
-    "write",
-    [_write_state_json, _write_state_markdown, _write_challenger_report],
-    ids=["write_json", "write_markdown", "write_report"],
-)
+@pytest.mark.parametrize("write", WRITERS)
 @pytest.mark.parametrize("has_existing", [False, True])
-def test_interrupted_report_write_preserves_destination_and_cleans_temporary(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    write: ReportWriter,
-    has_existing: bool,
+def test_interrupted_report_write_preserves_old_bytes_and_removes_staging(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, write: ReportWriter, has_existing: bool
 ) -> None:
-    destination = tmp_path / "report.json"
+    destination = tmp_path / "report"
+    old = b"prior complete report\r\n"
     if has_existing:
-        destination.write_text("prior complete content\n", encoding="utf-8")
-
+        destination.write_bytes(old)
     writers: list[InterruptedWriter] = []
 
     def interrupted_fdopen(descriptor: int, *args: object, **kwargs: object) -> InterruptedWriter:
-        writer = InterruptedWriter(descriptor)
-        writers.append(writer)
-        return writer
+        handle = InterruptedWriter(descriptor)
+        writers.append(handle)
+        return handle
 
     monkeypatch.setattr(os, "fdopen", interrupted_fdopen)
     with pytest.raises(OSError, match="simulated write interruption"):
-        write(destination)
-
+        write(destination, payload(0))
     if has_existing:
-        assert destination.read_text(encoding="utf-8") == "prior complete content\n"
+        assert destination.read_bytes() == old
+        assert list(tmp_path.iterdir()) == [destination]
     else:
-        assert not destination.exists()
-    assert writers and writers[0].closed
-    leftovers = [path for path in tmp_path.iterdir() if path != destination]
-    assert leftovers == []
+        assert not list(tmp_path.iterdir())
+    assert len(writers) == 1 and writers[0].closed
 
 
-def test_write_json_round_trips_byte_compatible_format(tmp_path: Path) -> None:
-    payload = {
-        "zeta": [3, 1, 2],
-        "alpha": {"nested": "café", "flag": True, "missing": None},
-        "count": 7,
-    }
-    destination = write_json(tmp_path / "state.json", payload)
-
-    expected = json.dumps(payload, indent=2, sort_keys=True, default=str) + "\n"
-    assert destination.read_text(encoding="utf-8") == expected
-    assert json.loads(destination.read_text(encoding="utf-8")) == payload
-
-
-def test_write_report_round_trips_byte_compatible_format(tmp_path: Path) -> None:
-    report = {
-        "evaluation_version": "runway-test-v1",
-        "challenger": {"key": "qwen3-embedding-0.6b"},
-        "rows": [{"metric": "mrr", "value": 0.5}],
-    }
-    destination = NeuralChallengerEvaluator.write_report(report, tmp_path / "report.json")
-
-    expected = json.dumps(report, indent=2, sort_keys=True, default=str) + "\n"
-    assert destination.read_text(encoding="utf-8") == expected
-    assert json.loads(destination.read_text(encoding="utf-8")) == report
-
-
-def test_write_json_creates_missing_parent_directories(tmp_path: Path) -> None:
-    destination = write_json(tmp_path / "missing" / "nested" / "state.json", {"ok": True})
-
-    assert json.loads(destination.read_text(encoding="utf-8")) == {"ok": True}
-    leftovers = [
-        path for path in destination.parent.iterdir() if path != destination and path.is_file()
-    ]
-    assert leftovers == []
-
-
-@pytest.mark.parametrize("writer_kind", ["write_json", "write_markdown", "write_report"])
-def test_concurrent_readers_never_observe_partial_report(
-    tmp_path: Path,
-    writer_kind: str,
+@pytest.mark.parametrize("write", WRITERS)
+def test_success_never_opens_the_live_report_for_an_in_place_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, write: ReportWriter
 ) -> None:
-    destination = tmp_path / "state.json"
-    iterations = 300
-    observed_iterations: list[int] = []
-    observed_reads = 0
-    decode_errors: list[json.JSONDecodeError] = []
-    malformed_reads: list[str] = []
-    writer_finished = threading.Event()
+    destination = tmp_path / "report"
+    destination.write_bytes(b"prior complete report\n")
+    reference = tmp_path / "legacy"
+    reference.write_text(legacy_content(write, 4), encoding="utf-8")
+    expected = reference.read_bytes()
+    write_text = Path.write_text
 
-    def payload(index: int) -> dict[str, object]:
-        return {"iteration": index, "padding": "x" * 4096}
+    def fail_direct_write(path: Path, data: str, *args: object, **kwargs: object) -> int:
+        if path == destination:
+            with path.open("w", encoding="utf-8") as handle:
+                handle.write(data[:8])
+            raise OSError("in-place report interrupted")
+        return write_text(path, data, *args, **kwargs)
 
-    def write(index: int) -> None:
-        if writer_kind == "write_json":
-            write_json(destination, payload(index))
-        elif writer_kind == "write_markdown":
-            write_markdown(destination, "Report", payload(index))
-        else:
-            NeuralChallengerEvaluator.write_report(payload(index), destination)
+    monkeypatch.setattr(Path, "write_text", fail_direct_write)
+    assert write(destination, payload(4)) == destination
+    assert destination.read_bytes() == expected
 
-    expected_markdown: set[str] | None = None
-    if writer_kind == "write_markdown":
-        expected_dir = tmp_path / "expected"
-        expected_dir.mkdir()
-        for index in range(iterations):
-            write_markdown(expected_dir / f"{index}.md", "Report", payload(index))
-        expected_markdown = {path.read_text(encoding="utf-8") for path in expected_dir.iterdir()}
 
-    def writer() -> None:
-        for index in range(iterations):
-            write(index)
-        writer_finished.set()
+@pytest.mark.parametrize("write", WRITERS)
+def test_reports_match_legacy_bytes_and_make_missing_parents(
+    tmp_path: Path, write: ReportWriter
+) -> None:
+    output = tmp_path / "missing" / "nested" / "report"
+    reference = tmp_path / "legacy"
+    reference.write_text(legacy_content(write, 7), encoding="utf-8")
+    assert write(output, payload(7)) == output
+    assert output.read_bytes() == reference.read_bytes()
+    assert list(output.parent.iterdir()) == [output]
+    if write is not markdown:
+        parsed = json.loads(output.read_bytes())
+        assert parsed["iteration"] == 7
+        assert parsed["generic"] == "synthetic.bin"
+        assert parsed["note"] == "café"
+
+
+@pytest.mark.parametrize("write", WRITERS)
+def test_concurrent_reader_observes_only_complete_report_generations(
+    tmp_path: Path, write: ReportWriter
+) -> None:
+    destination = tmp_path / "report"
+    reference = tmp_path / "legacy"
+    iterations = 24
+    expected = []
+    for index in range(iterations):
+        reference.write_text(legacy_content(write, index), encoding="utf-8")
+        expected.append(reference.read_bytes())
+    reference.unlink()
+
+    first_read = threading.Event()
+    new_generation_read = threading.Event()
+    finished = threading.Event()
+    snapshots: list[int] = []
+    write(destination, payload(0))
 
     def reader() -> None:
-        nonlocal observed_reads
-        while True:
+        while not finished.is_set():
             try:
-                text = destination.read_text(encoding="utf-8")
-            except FileNotFoundError:
-                text = None
-            if text is not None:
-                observed_reads += 1
-                if expected_markdown is not None:
-                    if text not in expected_markdown:
-                        malformed_reads.append(text[:80])
-                else:
-                    try:
-                        loaded = json.loads(text)
-                    except json.JSONDecodeError as exc:
-                        decode_errors.append(exc)
-                    else:
-                        observed_iterations.append(int(loaded["iteration"]))
-            if writer_finished.is_set():
-                break
+                data = destination.read_bytes()
+            except PermissionError:
+                if sys.platform != "win32":
+                    raise
+            else:
+                assert data in expected, f"observed an incomplete {len(data)}-byte report"
+                index = expected.index(data)
+                snapshots.append(index)
+                first_read.set()
+                if index:
+                    new_generation_read.set()
+            time.sleep(0.001)
 
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        writer_future = pool.submit(writer)
-        reader_future = pool.submit(reader)
-        writer_future.result()
-        writer_finished.set()
-        reader_future.result()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        worker = pool.submit(reader)
+        try:
+            assert first_read.wait(5), "reader did not start"
+            write(destination, payload(1))
+            assert new_generation_read.wait(5), "reader did not observe a replacement"
+            for index in range(2, iterations):
+                write(destination, payload(index))
+        finally:
+            finished.set()
+            worker.result(timeout=5)
 
-    assert decode_errors == []
-    assert malformed_reads == []
-    assert observed_reads > 0
-    if expected_markdown is None:
-        assert observed_iterations
-        assert all(0 <= index < iterations for index in observed_iterations)
-    assert not [path for path in tmp_path.iterdir() if path != destination and path.is_file()]
+    assert len(snapshots) >= 2
+    assert destination.read_bytes() == expected[-1]
+    assert list(tmp_path.iterdir()) == [destination]
