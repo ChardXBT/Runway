@@ -8,9 +8,11 @@ import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+from runway.evaluation.experiments import ExperimentRunner
 from runway.evaluation.neural_challengers import NeuralChallengerEvaluator
 from runway.evaluation.reports import write_json, write_markdown
 
@@ -180,3 +182,38 @@ def test_concurrent_reader_observes_only_complete_report_generations(
     assert len(snapshots) >= 2
     assert destination.read_bytes() == expected[-1]
     assert list(tmp_path.iterdir()) == [destination]
+
+
+def test_failed_holdout_marker_write_still_blocks_a_second_scoring_attempt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner = object.__new__(ExperimentRunner)
+    runner.artifact_root = tmp_path
+    monkeypatch.setattr(
+        runner, "datasets", SimpleNamespace(labels=lambda *args, **kwargs: []), raising=False
+    )
+    calls = []
+
+    def score(*args, **kwargs):
+        calls.append("scored")
+        return {"synthetic": True}
+
+    monkeypatch.setattr(runner, "_score_artifact", score)
+    marker = tmp_path / "HOLDOUT_EVALUATED.json"
+    real_write = Path.write_text
+
+    def interrupted_marker(path: Path, data: str, *args: object, **kwargs: object) -> int:
+        if path == marker:
+            with path.open("w", encoding="utf-8") as handle:
+                handle.write("{")
+            raise OSError("synthetic marker write failed")
+        return real_write(path, data, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", interrupted_marker)
+    fixture = {"splits": ["locked_holdout"], "dataset_version": "synthetic"}
+    with pytest.raises(OSError, match="synthetic marker write failed"):
+        runner.evaluate_holdout(fixture, winning_weights={})
+    assert marker.read_bytes() == b"{"
+    with pytest.raises(RuntimeError, match="already been evaluated"):
+        runner.evaluate_holdout(fixture, winning_weights={})
+    assert calls == ["scored"]

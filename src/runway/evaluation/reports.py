@@ -16,6 +16,20 @@ def write_json(path: Path, payload: object) -> Path:
     return path
 
 
+def write_holdout_marker(path: Path, payload: object) -> Path:
+    """Preserve marker visibility even if writing its audit details fails.
+
+    Existing holdout gates use presence, not valid JSON, to reject another run.
+    This preserves that publication behavior, not a cross-process claim.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(payload, indent=2, sort_keys=True, default=str) + "\n",
+        encoding="utf-8",
+    )
+    return path
+
+
 def write_markdown(path: Path, title: str, payload: dict[str, Any]) -> Path:
     lines = [f"# {title}", ""]
     for key, value in payload.items():
