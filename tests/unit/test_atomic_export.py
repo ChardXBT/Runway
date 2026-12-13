@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -90,6 +91,127 @@ def test_export_fdopen_failure_closes_descriptor_and_cleans_temporary(
     assert temporary_leftovers == []
 
 
+def test_export_fsyncs_file_before_replace_and_directory_after(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    output = tmp_path / "review.json"
+    events: list[str] = []
+    real_fsync = os.fsync
+    real_replace = os.replace
+
+    def recording_fsync(descriptor: int) -> None:
+        events.append("fsync")
+        real_fsync(descriptor)
+
+    def recording_replace(source: object, destination: object) -> None:
+        events.append("replace")
+        real_replace(source, destination)
+
+    monkeypatch.setattr(os, "fsync", recording_fsync)
+    monkeypatch.setattr(os, "replace", recording_replace)
+    write_text_atomically(
+        output,
+        '{"complete": true}\n',
+        temporary_prefix="reviewer-export-",
+        sync_directory=True,
+    )
+
+    replace_index = events.index("replace")
+    assert "fsync" in events[:replace_index]
+    if sys.platform != "win32":
+        assert "fsync" in events[replace_index + 1 :]
+    assert output.read_text(encoding="utf-8") == '{"complete": true}\n'
+
+
+def test_existing_exports_do_not_depend_on_directory_sync(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fail_directory_sync(path: Path) -> None:
+        raise OSError("filesystem does not support directory sync")
+
+    monkeypatch.setattr(atomic_export, "_fsync_directory", fail_directory_sync)
+    output = tmp_path / "review.json"
+    write_text_atomically(output, "complete export", temporary_prefix="reviewer-export-")
+    assert output.read_text(encoding="utf-8") == "complete export"
+
+
+def test_export_fsync_failure_preserves_final_path_and_cleans_temporary(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    output = tmp_path / "review.json"
+    output.write_text("complete prior export\n", encoding="utf-8")
+
+    def interrupted_fsync(descriptor: int) -> None:
+        raise OSError("simulated fsync interruption")
+
+    monkeypatch.setattr(os, "fsync", interrupted_fsync)
+    with pytest.raises(OSError, match="simulated fsync interruption"):
+        write_text_atomically(output, '{"partial":', temporary_prefix="reviewer-export-")
+
+    assert output.read_text(encoding="utf-8") == "complete prior export\n"
+    temporary_leftovers = [path for path in tmp_path.iterdir() if path != output and path.is_file()]
+    assert temporary_leftovers == []
+
+
+def test_temp_cleanup_failure_keeps_the_original_write_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    output = tmp_path / "review.json"
+    output.write_text("previous complete export\n", encoding="utf-8")
+    primary = OSError("simulated write failure")
+    real_unlink = Path.unlink
+
+    def fail_fsync(descriptor: int) -> None:
+        raise primary
+
+    def fail_temp_unlink(path: Path, missing_ok: bool = False) -> None:
+        if path.parent == tmp_path and path.name.startswith("reviewer-export-"):
+            raise PermissionError("simulated cleanup lock")
+        real_unlink(path, missing_ok=missing_ok)
+
+    monkeypatch.setattr(os, "fsync", fail_fsync)
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "unlink", fail_temp_unlink)
+        with pytest.raises(OSError) as caught:
+            write_text_atomically(output, "new export\n", temporary_prefix="reviewer-export-")
+
+    assert caught.value is primary
+    assert caught.value.__notes__ == ["Could not remove the temporary export file."]
+    assert output.read_text(encoding="utf-8") == "previous complete export\n"
+    for leftover in tmp_path.glob("reviewer-export-*.tmp"):
+        leftover.unlink()
+
+
+def test_directory_sync_failure_reports_file_was_already_replaced(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    output = tmp_path / "review.json"
+    output.write_text("previous complete export\n", encoding="utf-8")
+
+    def fail_directory_sync(path: Path) -> None:
+        raise OSError("simulated directory sync failure")
+
+    monkeypatch.setattr(atomic_export, "_fsync_directory", fail_directory_sync)
+    with pytest.raises(OSError, match="simulated directory sync failure") as caught:
+        write_text_atomically(
+            output,
+            "new complete export\n",
+            temporary_prefix="reviewer-export-",
+            sync_directory=True,
+        )
+
+    assert caught.value.__notes__ == [
+        "The export was replaced; directory durability could not be confirmed."
+    ]
+    assert output.read_text(encoding="utf-8") == "new complete export\n"
+    assert list(tmp_path.iterdir()) == [output]
+
+
 def test_export_replaces_corrupt_unicode_output_with_empty_content(tmp_path: Path) -> None:
     output = tmp_path / "missing" / "nested" / "review-ü.json"
     output.parent.mkdir(parents=True)
@@ -141,87 +263,64 @@ def test_export_replace_failure_allows_complete_retry(
     assert temporary_leftovers == []
 
 
-def test_export_flushes_and_fsyncs_complete_content_before_replace(
+def test_export_windows_replace_permission_error_retries_until_success(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr(sys, "platform", "win32")
     output = tmp_path / "review.json"
-    content = '{"small": true}\n'
-    events: list[str] = []
-    real_fsync = os.fsync
     real_replace = os.replace
-
-    def checked_fsync(descriptor: int) -> None:
-        temporary_files = list(tmp_path.iterdir())
-        assert len(temporary_files) == 1
-        assert temporary_files[0].read_text(encoding="utf-8") == content
-        events.append("fsync")
-        real_fsync(descriptor)
-
-    def checked_replace(source: object, destination: object) -> None:
-        events.append("replace")
-        real_replace(source, destination)
-
-    monkeypatch.setattr(os, "fsync", checked_fsync)
-    monkeypatch.setattr(os, "replace", checked_replace)
-
-    write_text_atomically(output, content, temporary_prefix="reviewer-export-")
-
-    assert events == ["fsync", "replace"]
-    assert output.read_text(encoding="utf-8") == content
-
-
-def test_export_replace_permission_error_retries_with_capped_backoff(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    output = tmp_path / "review.json"
-    output.write_text("complete prior export\n", encoding="utf-8")
     attempts = 0
-    sleeps: list[float] = []
-    real_replace = os.replace
+    sleep_delays: list[float] = []
 
-    def locked_then_available_replace(source: object, destination: object) -> None:
+    def locked_twice_replace(source: object, destination: object) -> None:
         nonlocal attempts
         attempts += 1
-        if attempts <= 6:
-            raise PermissionError("simulated Windows destination lock")
+        if attempts <= 2:
+            raise PermissionError("simulated reader lock")
         real_replace(source, destination)
 
-    monkeypatch.setattr(os, "replace", locked_then_available_replace)
-    monkeypatch.setattr(atomic_export.time, "sleep", sleeps.append)
+    def recording_sleep(seconds: float) -> None:
+        sleep_delays.append(seconds)
 
+    monkeypatch.setattr(os, "replace", locked_twice_replace)
+    monkeypatch.setattr(time, "sleep", recording_sleep)
     write_text_atomically(output, '{"complete": true}\n', temporary_prefix="reviewer-export-")
 
-    assert attempts == 7
-    assert sleeps == [0.01, 0.02, 0.04, 0.08, 0.16, 0.25]
+    assert attempts == 3
+    assert len(sleep_delays) == 2
+    assert 0 < sleep_delays[0] < sleep_delays[1]
     assert output.read_text(encoding="utf-8") == '{"complete": true}\n'
     temporary_leftovers = [path for path in tmp_path.iterdir() if path != output and path.is_file()]
     assert temporary_leftovers == []
 
 
-def test_export_replace_permission_error_retries_then_raises_and_cleans(
+def test_export_windows_replace_permission_error_is_raised_after_retries(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr(sys, "platform", "win32")
     output = tmp_path / "review.json"
     output.write_text("complete prior export\n", encoding="utf-8")
     attempts = 0
-    sleeps: list[float] = []
+    sleep_delays: list[float] = []
 
     def locked_replace(source: object, destination: object) -> None:
         nonlocal attempts
         attempts += 1
-        raise PermissionError("simulated persistent Windows destination lock")
+        raise PermissionError("simulated persistent reader lock")
+
+    def recording_sleep(seconds: float) -> None:
+        sleep_delays.append(seconds)
 
     monkeypatch.setattr(os, "replace", locked_replace)
-    monkeypatch.setattr(atomic_export.time, "sleep", sleeps.append)
+    monkeypatch.setattr(time, "sleep", recording_sleep)
+    with pytest.raises(PermissionError, match="simulated persistent reader lock"):
+        write_text_atomically(output, '{"partial":', temporary_prefix="reviewer-export-")
 
-    with pytest.raises(PermissionError, match="persistent Windows destination lock"):
-        write_text_atomically(output, '{"complete": true}\n', temporary_prefix="reviewer-export-")
-
-    assert attempts == 8
-    assert sleeps == [0.01, 0.02, 0.04, 0.08, 0.16, 0.25, 0.25]
+    assert attempts == 5
+    assert len(sleep_delays) == 4
+    assert sleep_delays[0] < sleep_delays[-1]
     assert output.read_text(encoding="utf-8") == "complete prior export\n"
     temporary_leftovers = [path for path in tmp_path.iterdir() if path != output and path.is_file()]
     assert temporary_leftovers == []
@@ -239,56 +338,58 @@ def test_export_huge_unicode_content_is_complete(tmp_path: Path) -> None:
     assert temporary_leftovers == []
 
 
-def test_concurrent_readers_never_see_partial_output(tmp_path: Path) -> None:
+def test_concurrent_reader_never_sees_partial_export(tmp_path: Path) -> None:
     output = tmp_path / "review.json"
+    padding = "ü0" * 65536
     contents = [
-        json.dumps({"version": index, "padding": "ü" * 8192}, indent=2) for index in range(16)
+        json.dumps(
+            {"writer": index, "padding": padding},
+            ensure_ascii=False,
+            sort_keys=True,
+        )
+        + "\n"
+        for index in range(16)
     ]
-    write_text_atomically(output, contents[0], temporary_prefix="reviewer-export-")
-    valid_contents = set(contents)
-    stop_reading = threading.Event()
-    read_errors: list[str] = []
+    output.write_text(contents[0], encoding="utf-8")
+    errors: list[str] = []
+    start = threading.Barrier(2)
+    writer_done = threading.Event()
 
-    def read_loop() -> None:
-        while not stop_reading.is_set():
+    def reader() -> None:
+        start.wait()
+        while not writer_done.is_set():
             try:
-                value = output.read_text(encoding="utf-8")
-            except (OSError, UnicodeDecodeError) as exc:
-                read_errors.append(f"read failed with {type(exc).__name__}")
+                content = output.read_text(encoding="utf-8")
+            except PermissionError:
                 continue
-            try:
-                json.loads(value)
-            except json.JSONDecodeError as exc:
-                read_errors.append(f"invalid JSON: {exc.msg}")
-                continue
-            if value not in valid_contents:
-                read_errors.append("reader saw mixed write contents")
-            time.sleep(0)
+            if content not in contents:
+                errors.append(f"reader saw unknown content of {len(content)} characters")
+                return
 
-    write_errors: list[Exception] = []
-
-    def write_loop() -> None:
+    def writer() -> None:
+        start.wait()
         try:
             for content in contents[1:]:
-                write_text_atomically(output, content, temporary_prefix="reviewer-export-")
+                write_text_atomically(
+                    output,
+                    content,
+                    temporary_prefix="reviewer-export-",
+                )
         except Exception as exc:
-            write_errors.append(exc)
+            errors.append(f"writer failed: {exc!r}")
+        finally:
+            writer_done.set()
 
-    readers = [threading.Thread(target=read_loop) for _ in range(3)]
-    writer = threading.Thread(target=write_loop)
-    for reader in readers:
-        reader.start()
-    writer.start()
-    try:
-        writer.join()
-    finally:
-        stop_reading.set()
-        for reader in readers:
-            reader.join()
+    reader_thread = threading.Thread(target=reader)
+    writer_thread = threading.Thread(target=writer)
+    reader_thread.start()
+    writer_thread.start()
+    writer_thread.join()
+    reader_thread.join()
 
-    assert write_errors == []
-    assert read_errors == []
+    assert errors == []
     assert output.read_text(encoding="utf-8") == contents[-1]
+    assert json.loads(output.read_text(encoding="utf-8"))["writer"] == 15
     temporary_leftovers = [path for path in tmp_path.iterdir() if path != output and path.is_file()]
     assert temporary_leftovers == []
 

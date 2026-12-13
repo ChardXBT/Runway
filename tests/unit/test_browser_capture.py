@@ -38,10 +38,7 @@ class PartialThenFailWriter:
     def __init__(self, handle: TextIO) -> None:
         self.handle = handle
 
-    def __enter__(self) -> PartialThenFailWriter:
-        return self
-
-    def __exit__(self, *args: object) -> None:
+    def close(self) -> None:
         self.handle.close()
 
     def write(self, content: str) -> int:

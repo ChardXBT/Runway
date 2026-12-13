@@ -21,7 +21,7 @@ from runway.db.models import (
 )
 from runway.discovery.service import DiscoveryService
 from runway.evaluation.datasets import DatasetRepository, EvaluationSplit
-from runway.evaluation.reports import write_json, write_markdown
+from runway.evaluation.reports import write_holdout_marker, write_json, write_markdown
 from runway.intelligence.embeddings import configuration_hash
 from runway.intelligence.profile import StyleProfileService
 
@@ -248,7 +248,7 @@ async def run_candidate_evaluation(
         artifact,
     )
     if "locked_holdout" in splits:
-        write_json(
+        write_holdout_marker(
             destination / "HOLDOUT_USE.json",
             {
                 "dataset_version": repository.canonical().dataset_version,
