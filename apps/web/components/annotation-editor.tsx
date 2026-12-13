@@ -74,6 +74,11 @@ function annotationMatchesFields(
 }
 
 export function AnnotationEditor({ postId }: { postId: number }) {
+  // An unsaved form and in-flight reconciliation belong to one post.
+  return <AnnotationEditorRecord key={postId} postId={postId} />;
+}
+
+function AnnotationEditorRecord({ postId }: { postId: number }) {
   const [job, setJob] = useState<AnnotationJobView>({
     kind: "pending",
     operation: "load",
@@ -103,6 +108,7 @@ export function AnnotationEditor({ postId }: { postId: number }) {
           malformedMessage:
             "The annotation response was unreadable. Reload before editing this record.",
         });
+        if (controller.signal.aborted) return;
         setJob({
           kind: "success",
           operation: "load",

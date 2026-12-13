@@ -27,6 +27,26 @@ afterEach(() => {
 });
 
 describe("backstage components", () => {
+
+  it("does not carry a previous post's form into a newly selected post", async () => {
+    const nextAnnotation = {
+      ...annotation,
+      effective: { ...annotation.effective, scene_description: "A different post." },
+    };
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce({ ok: true, json: async () => annotation })
+      .mockResolvedValueOnce({ ok: true, json: async () => nextAnnotation });
+    vi.stubGlobal("fetch", fetchMock);
+    const view = render(<AnnotationEditor postId={20} />);
+    const previousScene = await screen.findByLabelText("Scene description");
+    fireEvent.change(previousScene, { target: { value: "Unsaved old post draft" } });
+
+    view.rerender(<AnnotationEditor postId={21} />);
+    expect(screen.queryByLabelText("Scene description")).not.toBeInTheDocument();
+    expect(await screen.findByLabelText("Scene description")).toHaveValue("A different post.");
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
   it("locks duplicate annotation saves and confirms only validated data", async () => {
     let resolveSave!: (value: unknown) => void;
     const pendingSave = new Promise((resolve) => {
