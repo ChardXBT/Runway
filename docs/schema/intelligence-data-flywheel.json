@@ -73,7 +73,8 @@
               "account_id"
             ],
             "name": "ix_account_metric_days_account_id",
-            "unique": false
+            "unique": false,
+            "where": null
           }
         ],
         "unique_constraints": [
@@ -172,7 +173,8 @@
               "account_id"
             ],
             "name": "ix_account_metric_snapshots_account_id",
-            "unique": false
+            "unique": false,
+            "where": null
           }
         ],
         "unique_constraints": []
@@ -269,21 +271,24 @@
               "channel_id"
             ],
             "name": "ix_active_learning_batches_channel_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "status"
             ],
             "name": "ix_active_learning_batches_status",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "target"
             ],
             "name": "ix_active_learning_batches_target",
-            "unique": false
+            "unique": false,
+            "where": null
           }
         ],
         "unique_constraints": [
@@ -395,35 +400,40 @@
               "priority_rank"
             ],
             "name": "ix_active_learning_priority",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "active_learning_batch_id"
             ],
             "name": "ix_active_learning_selections_active_learning_batch_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "group_key"
             ],
             "name": "ix_active_learning_selections_group_key",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "label_status"
             ],
             "name": "ix_active_learning_selections_label_status",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "split"
             ],
             "name": "ix_active_learning_selections_split",
-            "unique": false
+            "unique": false,
+            "where": null
           }
         ],
         "unique_constraints": [
@@ -502,7 +512,8 @@
               "post_annotation_id"
             ],
             "name": "ix_annotation_corrections_post_annotation_id",
-            "unique": false
+            "unique": false,
+            "where": null
           }
         ],
         "unique_constraints": []
@@ -621,35 +632,40 @@
               "id"
             ],
             "name": "ix_annotation_refresh_checkpoint",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "annotation_refresh_run_id"
             ],
             "name": "ix_annotation_refresh_items_annotation_refresh_run_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "post_id"
             ],
             "name": "ix_annotation_refresh_items_post_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "source_content_hash"
             ],
             "name": "ix_annotation_refresh_items_source_content_hash",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "status"
             ],
             "name": "ix_annotation_refresh_items_status",
-            "unique": false
+            "unique": false,
+            "where": null
           }
         ],
         "unique_constraints": [
@@ -803,35 +819,40 @@
               "active"
             ],
             "name": "ix_annotation_refresh_runs_active",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "annotation_version"
             ],
             "name": "ix_annotation_refresh_runs_annotation_version",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "channel_id"
             ],
             "name": "ix_annotation_refresh_runs_channel_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "plan_hash"
             ],
             "name": "ix_annotation_refresh_runs_plan_hash",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "status"
             ],
             "name": "ix_annotation_refresh_runs_status",
-            "unique": false
+            "unique": false,
+            "where": null
           }
         ],
         "unique_constraints": [
@@ -899,28 +920,32 @@
               "id"
             ],
             "name": "ix_audit_events_created",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "entity_id"
             ],
             "name": "ix_audit_events_entity_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "entity_type"
             ],
             "name": "ix_audit_events_entity_type",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "event_type"
             ],
             "name": "ix_audit_events_event_type",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
@@ -929,7 +954,8 @@
               "id"
             ],
             "name": "ix_audit_events_type_created",
-            "unique": false
+            "unique": false,
+            "where": null
           }
         ],
         "unique_constraints": []
@@ -1061,21 +1087,24 @@
               "channel_id"
             ],
             "name": "ix_blind_studies_channel_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "status"
             ],
             "name": "ix_blind_studies_status",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "target"
             ],
             "name": "ix_blind_studies_target",
-            "unique": false
+            "unique": false,
+            "where": null
           }
         ],
         "unique_constraints": [
@@ -1300,63 +1329,72 @@
               "display_order"
             ],
             "name": "ix_blind_study_case_order",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "blind_study_id"
             ],
             "name": "ix_blind_study_cases_blind_study_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "candidate_image_id"
             ],
             "name": "ix_blind_study_cases_candidate_image_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "first_candidate_id"
             ],
             "name": "ix_blind_study_cases_first_candidate_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "group_key"
             ],
             "name": "ix_blind_study_cases_group_key",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "media_asset_id"
             ],
             "name": "ix_blind_study_cases_media_asset_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "second_candidate_id"
             ],
             "name": "ix_blind_study_cases_second_candidate_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "split"
             ],
             "name": "ix_blind_study_cases_split",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "third_candidate_id"
             ],
             "name": "ix_blind_study_cases_third_candidate_id",
-            "unique": false
+            "unique": false,
+            "where": null
           }
         ],
         "unique_constraints": [
@@ -1538,14 +1576,16 @@
               "blind_study_case_id"
             ],
             "name": "ix_blind_study_responses_blind_study_case_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "review_session"
             ],
             "name": "ix_blind_study_responses_review_session",
-            "unique": false
+            "unique": false,
+            "where": null
           }
         ],
         "unique_constraints": [
@@ -1790,7 +1830,8 @@
               "id"
             ],
             "name": "ix_candidate_exposure_candidate_event_created",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
@@ -1799,7 +1840,8 @@
               "event_type"
             ],
             "name": "ix_candidate_exposure_cluster",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
@@ -1808,56 +1850,64 @@
               "created_at"
             ],
             "name": "ix_candidate_exposure_session",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "candidate_image_id"
             ],
             "name": "ix_candidate_exposures_candidate_image_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "caption_slate_id"
             ],
             "name": "ix_candidate_exposures_caption_slate_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "channel_id"
             ],
             "name": "ix_candidate_exposures_channel_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "cluster_key"
             ],
             "name": "ix_candidate_exposures_cluster_key",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "event_type"
             ],
             "name": "ix_candidate_exposures_event_type",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "search_run_id"
             ],
             "name": "ix_candidate_exposures_search_run_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "session_key"
             ],
             "name": "ix_candidate_exposures_session_key",
-            "unique": false
+            "unique": false,
+            "where": null
           }
         ],
         "unique_constraints": [
@@ -2151,49 +2201,56 @@
               "direct_image_url"
             ],
             "name": "ix_candidate_images_direct_image_url",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "diversity_cluster_key"
             ],
             "name": "ix_candidate_images_diversity_cluster_key",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "final_rank_score"
             ],
             "name": "ix_candidate_images_final_rank_score",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "media_asset_id"
             ],
             "name": "ix_candidate_images_media_asset_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "search_run_id"
             ],
             "name": "ix_candidate_images_search_run_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "source_domain"
             ],
             "name": "ix_candidate_images_source_domain",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "topic_eligibility_class"
             ],
             "name": "ix_candidate_images_topic_eligibility_class",
-            "unique": false
+            "unique": false,
+            "where": null
           }
         ],
         "unique_constraints": []
@@ -2643,84 +2700,96 @@
               "display_order"
             ],
             "name": "ix_caption_candidate_display",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "caption_slate_id"
             ],
             "name": "ix_caption_candidate_records_caption_slate_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "channel_id"
             ],
             "name": "ix_caption_candidate_records_channel_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "editorial_angle"
             ],
             "name": "ix_caption_candidate_records_editorial_angle",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "eligible"
             ],
             "name": "ix_caption_candidate_records_eligible",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "feature_schema_version"
             ],
             "name": "ix_caption_candidate_records_feature_schema_version",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "feature_snapshot_hash"
             ],
             "name": "ix_caption_candidate_records_feature_snapshot_hash",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "final_score"
             ],
             "name": "ix_caption_candidate_records_final_score",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "origin"
             ],
             "name": "ix_caption_candidate_records_origin",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "parent_candidate_id"
             ],
             "name": "ix_caption_candidate_records_parent_candidate_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "source_proposal_event_id"
             ],
             "name": "ix_caption_candidate_records_source_proposal_event_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "structure"
             ],
             "name": "ix_caption_candidate_records_structure",
-            "unique": false
+            "unique": false,
+            "where": null
           }
         ],
         "unique_constraints": [
@@ -2885,28 +2954,32 @@
               "candidate_image_id"
             ],
             "name": "ix_caption_exposures_candidate_image_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "caption_slate_id"
             ],
             "name": "ix_caption_exposures_caption_slate_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "channel_id"
             ],
             "name": "ix_caption_exposures_channel_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "proposal_id"
             ],
             "name": "ix_caption_exposures_proposal_id",
-            "unique": false
+            "unique": false,
+            "where": null
           }
         ],
         "unique_constraints": [
@@ -3028,35 +3101,40 @@
               "candidate_image_id"
             ],
             "name": "ix_caption_feedback_candidate_image_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "image_verdict"
             ],
             "name": "ix_caption_feedback_image_verdict",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "preferred_structure"
             ],
             "name": "ix_caption_feedback_preferred_structure",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "proposal_id"
             ],
             "name": "ix_caption_feedback_proposal_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "verdict"
             ],
             "name": "ix_caption_feedback_verdict",
-            "unique": false
+            "unique": false,
+            "where": null
           }
         ],
         "unique_constraints": []
@@ -3263,49 +3341,56 @@
               "candidate_image_id"
             ],
             "name": "ix_caption_slates_candidate_image_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "channel_id"
             ],
             "name": "ix_caption_slates_channel_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "configuration_hash"
             ],
             "name": "ix_caption_slates_configuration_hash",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "model_run_id"
             ],
             "name": "ix_caption_slates_model_run_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "proposal_id"
             ],
             "name": "ix_caption_slates_proposal_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "retrieval_run_id"
             ],
             "name": "ix_caption_slates_retrieval_run_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "status"
             ],
             "name": "ix_caption_slates_status",
-            "unique": false
+            "unique": false,
+            "where": null
           }
         ],
         "unique_constraints": []
@@ -3430,21 +3515,24 @@
               "channel_id"
             ],
             "name": "ix_capture_runs_channel_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "mode"
             ],
             "name": "ix_capture_runs_mode",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "status"
             ],
             "name": "ix_capture_runs_status",
-            "unique": false
+            "unique": false,
+            "where": null
           }
         ],
         "unique_constraints": []
@@ -3572,35 +3660,40 @@
               "rule_type"
             ],
             "name": "ix_channel_policy_active",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "active"
             ],
             "name": "ix_channel_policy_rules_active",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "channel_id"
             ],
             "name": "ix_channel_policy_rules_channel_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "rule_type"
             ],
             "name": "ix_channel_policy_rules_rule_type",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "version_hash"
             ],
             "name": "ix_channel_policy_rules_version_hash",
-            "unique": false
+            "unique": false,
+            "where": null
           }
         ],
         "unique_constraints": []
@@ -3869,7 +3962,8 @@
               "account_id"
             ],
             "name": "ix_comment_records_account_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
@@ -3877,42 +3971,48 @@
               "published_at"
             ],
             "name": "ix_comment_records_account_published",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "content_id"
             ],
             "name": "ix_comment_records_content_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "has_owner_reply"
             ],
             "name": "ix_comment_records_has_owner_reply",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "parent_external_id"
             ],
             "name": "ix_comment_records_parent_external_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "platform"
             ],
             "name": "ix_comment_records_platform",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "status"
             ],
             "name": "ix_comment_records_status",
-            "unique": false
+            "unique": false,
+            "where": null
           }
         ],
         "unique_constraints": [
@@ -4058,49 +4158,56 @@
               "channel_id"
             ],
             "name": "ix_composed_retrieval_examples_channel_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "label_source"
             ],
             "name": "ix_composed_retrieval_examples_label_source",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "reference_media_asset_id"
             ],
             "name": "ix_composed_retrieval_examples_reference_media_asset_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "reviewed"
             ],
             "name": "ix_composed_retrieval_examples_reviewed",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "split"
             ],
             "name": "ix_composed_retrieval_examples_split",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "status"
             ],
             "name": "ix_composed_retrieval_examples_status",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "target_media_asset_id"
             ],
             "name": "ix_composed_retrieval_examples_target_media_asset_id",
-            "unique": false
+            "unique": false,
+            "where": null
           }
         ],
         "unique_constraints": [
@@ -4259,14 +4366,16 @@
               "platform"
             ],
             "name": "ix_connected_accounts_platform",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "status"
             ],
             "name": "ix_connected_accounts_status",
-            "unique": false
+            "unique": false,
+            "where": null
           }
         ],
         "unique_constraints": [
@@ -4366,14 +4475,16 @@
               "scheduled_for"
             ],
             "name": "ix_content_drafts_scheduled_for",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "status"
             ],
             "name": "ix_content_drafts_status",
-            "unique": false
+            "unique": false,
+            "where": null
           }
         ],
         "unique_constraints": []
@@ -4465,14 +4576,16 @@
               "captured_at"
             ],
             "name": "ix_content_metric_snapshots_content_captured",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "content_id"
             ],
             "name": "ix_content_metric_snapshots_content_id",
-            "unique": false
+            "unique": false,
+            "where": null
           }
         ],
         "unique_constraints": []
@@ -4596,14 +4709,16 @@
               "account_id"
             ],
             "name": "ix_draft_targets_account_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "draft_id"
             ],
             "name": "ix_draft_targets_draft_id",
-            "unique": false
+            "unique": false,
+            "where": null
           }
         ],
         "unique_constraints": [
@@ -4807,70 +4922,80 @@
               "created_at"
             ],
             "name": "ix_feedback_signal_context",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "candidate_image_id"
             ],
             "name": "ix_feedback_signals_candidate_image_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "channel_id"
             ],
             "name": "ix_feedback_signals_channel_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "experiment_id"
             ],
             "name": "ix_feedback_signals_experiment_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "proposal_id"
             ],
             "name": "ix_feedback_signals_proposal_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "source_caption_feedback_id"
             ],
             "name": "ix_feedback_signals_source_caption_feedback_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "source_event_key"
             ],
             "name": "ix_feedback_signals_source_event_key",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "source_proposal_event_id"
             ],
             "name": "ix_feedback_signals_source_proposal_event_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "target"
             ],
             "name": "ix_feedback_signals_target",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "verdict"
             ],
             "name": "ix_feedback_signals_verdict",
-            "unique": false
+            "unique": false,
+            "where": null
           }
         ],
         "unique_constraints": [
@@ -5046,42 +5171,48 @@
               "candidate_image_id"
             ],
             "name": "ix_generated_asset_lineage_candidate_image_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "channel_id"
             ],
             "name": "ix_generated_asset_lineage_channel_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "content_hash"
             ],
             "name": "ix_generated_asset_lineage_content_hash",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "generation_run_id"
             ],
             "name": "ix_generated_asset_lineage_generation_run_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "media_asset_id"
             ],
             "name": "ix_generated_asset_lineage_media_asset_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "review_status"
             ],
             "name": "ix_generated_asset_lineage_review_status",
-            "unique": false
+            "unique": false,
+            "where": null
           }
         ],
         "unique_constraints": [
@@ -5224,21 +5355,24 @@
               "channel_id"
             ],
             "name": "ix_generation_runs_channel_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "lease_expires_at"
             ],
             "name": "ix_generation_runs_lease_expires_at",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "status"
             ],
             "name": "ix_generation_runs_status",
-            "unique": false
+            "unique": false,
+            "where": null
           }
         ],
         "unique_constraints": []
@@ -5415,21 +5549,24 @@
               "agent_run_id"
             ],
             "name": "ix_image_generation_runs_agent_run_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "channel_id"
             ],
             "name": "ix_image_generation_runs_channel_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "status"
             ],
             "name": "ix_image_generation_runs_status",
-            "unique": false
+            "unique": false,
+            "where": null
           }
         ],
         "unique_constraints": []
@@ -5529,35 +5666,40 @@
               "created_at"
             ],
             "name": "ix_intelligence_activation_lookup",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "action"
             ],
             "name": "ix_intelligence_activations_action",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "channel_id"
             ],
             "name": "ix_intelligence_activations_channel_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "resource_type"
             ],
             "name": "ix_intelligence_activations_resource_type",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "target"
             ],
             "name": "ix_intelligence_activations_target",
-            "unique": false
+            "unique": false,
+            "where": null
           }
         ],
         "unique_constraints": []
@@ -5706,35 +5848,40 @@
               "started_at"
             ],
             "name": "ix_intelligence_agent_run_lookup",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "capability"
             ],
             "name": "ix_intelligence_agent_runs_capability",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "channel_id"
             ],
             "name": "ix_intelligence_agent_runs_channel_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "configuration_hash"
             ],
             "name": "ix_intelligence_agent_runs_configuration_hash",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "status"
             ],
             "name": "ix_intelligence_agent_runs_status",
-            "unique": false
+            "unique": false,
+            "where": null
           }
         ],
         "unique_constraints": [
@@ -5899,28 +6046,32 @@
               "status"
             ],
             "name": "ix_intelligence_agent_step_lookup",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "agent_run_id"
             ],
             "name": "ix_intelligence_agent_steps_agent_run_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "capability"
             ],
             "name": "ix_intelligence_agent_steps_capability",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "status"
             ],
             "name": "ix_intelligence_agent_steps_status",
-            "unique": false
+            "unique": false,
+            "where": null
           }
         ],
         "unique_constraints": [
@@ -6096,28 +6247,32 @@
               "channel_id"
             ],
             "name": "ix_intelligence_experiments_channel_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "configuration_hash"
             ],
             "name": "ix_intelligence_experiments_configuration_hash",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "parent_experiment_id"
             ],
             "name": "ix_intelligence_experiments_parent_experiment_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "selection_decision"
             ],
             "name": "ix_intelligence_experiments_selection_decision",
-            "unique": false
+            "unique": false,
+            "where": null
           }
         ],
         "unique_constraints": []
@@ -6311,42 +6466,48 @@
               "candidate_image_id"
             ],
             "name": "ix_intelligence_retrieval_runs_candidate_image_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "channel_id"
             ],
             "name": "ix_intelligence_retrieval_runs_channel_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "configuration_hash"
             ],
             "name": "ix_intelligence_retrieval_runs_configuration_hash",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "query_identity"
             ],
             "name": "ix_intelligence_retrieval_runs_query_identity",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "query_type"
             ],
             "name": "ix_intelligence_retrieval_runs_query_type",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "status"
             ],
             "name": "ix_intelligence_retrieval_runs_status",
-            "unique": false
+            "unique": false,
+            "where": null
           }
         ],
         "unique_constraints": []
@@ -6601,35 +6762,40 @@
               "kind"
             ],
             "name": "ix_media_assets_kind",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "original_url"
             ],
             "name": "ix_media_assets_original_url",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "perceptual_hash"
             ],
             "name": "ix_media_assets_perceptual_hash",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "sha256"
             ],
             "name": "ix_media_assets_sha256",
-            "unique": true
+            "unique": true,
+            "where": null
           },
           {
             "columns": [
               "source_domain"
             ],
             "name": "ix_media_assets_source_domain",
-            "unique": false
+            "unique": false,
+            "where": null
           }
         ],
         "unique_constraints": []
@@ -6743,14 +6909,16 @@
               "status"
             ],
             "name": "ix_model_runs_status",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "task_type"
             ],
             "name": "ix_model_runs_task_type",
-            "unique": false
+            "unique": false,
+            "where": null
           }
         ],
         "unique_constraints": []
@@ -6930,42 +7098,48 @@
               "candidate_image_id"
             ],
             "name": "ix_multimodal_rerank_runs_candidate_image_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "caption_slate_id"
             ],
             "name": "ix_multimodal_rerank_runs_caption_slate_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "channel_id"
             ],
             "name": "ix_multimodal_rerank_runs_channel_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "configuration_hash"
             ],
             "name": "ix_multimodal_rerank_runs_configuration_hash",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "label_source"
             ],
             "name": "ix_multimodal_rerank_runs_label_source",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "status"
             ],
             "name": "ix_multimodal_rerank_runs_status",
-            "unique": false
+            "unique": false,
+            "where": null
           }
         ],
         "unique_constraints": []
@@ -7382,112 +7556,128 @@
               "created_at"
             ],
             "name": "ix_pairwise_preference_training",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "candidate_image_id"
             ],
             "name": "ix_pairwise_preferences_candidate_image_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "channel_id"
             ],
             "name": "ix_pairwise_preferences_channel_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "experiment_id"
             ],
             "name": "ix_pairwise_preferences_experiment_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "feature_schema_version"
             ],
             "name": "ix_pairwise_preferences_feature_schema_version",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "feature_snapshot_hash"
             ],
             "name": "ix_pairwise_preferences_feature_snapshot_hash",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "group_key"
             ],
             "name": "ix_pairwise_preferences_group_key",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "label_source"
             ],
             "name": "ix_pairwise_preferences_label_source",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "learning_split"
             ],
             "name": "ix_pairwise_preferences_learning_split",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "preference_source"
             ],
             "name": "ix_pairwise_preferences_preference_source",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "proposal_id"
             ],
             "name": "ix_pairwise_preferences_proposal_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "source_event_key"
             ],
             "name": "ix_pairwise_preferences_source_event_key",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "source_exposure_id"
             ],
             "name": "ix_pairwise_preferences_source_exposure_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "source_proposal_event_id"
             ],
             "name": "ix_pairwise_preferences_source_proposal_event_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "source_study_response_id"
             ],
             "name": "ix_pairwise_preferences_source_study_response_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "target"
             ],
             "name": "ix_pairwise_preferences_target",
-            "unique": false
+            "unique": false,
+            "where": null
           }
         ],
         "unique_constraints": [
@@ -7619,21 +7809,24 @@
               "account_id"
             ],
             "name": "ix_platform_actions_account_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "action_type"
             ],
             "name": "ix_platform_actions_action_type",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "state"
             ],
             "name": "ix_platform_actions_state",
-            "unique": false
+            "unique": false,
+            "where": null
           }
         ],
         "unique_constraints": []
@@ -7824,42 +8017,48 @@
               "account_id"
             ],
             "name": "ix_platform_content_account_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "comment_count"
             ],
             "name": "ix_platform_content_comment_count",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "content_group_id"
             ],
             "name": "ix_platform_content_content_group_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "content_type"
             ],
             "name": "ix_platform_content_content_type",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "like_count"
             ],
             "name": "ix_platform_content_like_count",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "platform"
             ],
             "name": "ix_platform_content_platform",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
@@ -7867,21 +8066,24 @@
               "published_at"
             ],
             "name": "ix_platform_content_platform_published",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "share_count"
             ],
             "name": "ix_platform_content_share_count",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "view_count"
             ],
             "name": "ix_platform_content_view_count",
-            "unique": false
+            "unique": false,
+            "where": null
           }
         ],
         "unique_constraints": [
@@ -8077,7 +8279,8 @@
               "post_id"
             ],
             "name": "ix_post_annotations_post_id",
-            "unique": false
+            "unique": false,
+            "where": null
           }
         ],
         "unique_constraints": [
@@ -8299,7 +8502,8 @@
               "channel_id"
             ],
             "name": "ix_posts_channel_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
@@ -8307,28 +8511,32 @@
               "published_at"
             ],
             "name": "ix_posts_channel_published",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "date_precision"
             ],
             "name": "ix_posts_date_precision",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "is_training_eligible"
             ],
             "name": "ix_posts_is_training_eligible",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "post_type"
             ],
             "name": "ix_posts_post_type",
-            "unique": false
+            "unique": false,
+            "where": null
           }
         ],
         "unique_constraints": [
@@ -8449,35 +8657,40 @@
               "dataset_id"
             ],
             "name": "ix_preference_dataset_items_dataset_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "group_key"
             ],
             "name": "ix_preference_dataset_items_group_key",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "pairwise_preference_id"
             ],
             "name": "ix_preference_dataset_items_pairwise_preference_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "snapshot_hash"
             ],
             "name": "ix_preference_dataset_items_snapshot_hash",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "split"
             ],
             "name": "ix_preference_dataset_items_split",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
@@ -8486,7 +8699,8 @@
               "position"
             ],
             "name": "ix_preference_dataset_split",
-            "unique": false
+            "unique": false,
+            "where": null
           }
         ],
         "unique_constraints": [
@@ -8615,42 +8829,48 @@
               "created_at"
             ],
             "name": "ix_preference_dataset_lookup",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "channel_id"
             ],
             "name": "ix_preference_datasets_channel_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "configuration_hash"
             ],
             "name": "ix_preference_datasets_configuration_hash",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "feature_schema_version"
             ],
             "name": "ix_preference_datasets_feature_schema_version",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "status"
             ],
             "name": "ix_preference_datasets_status",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "target"
             ],
             "name": "ix_preference_datasets_target",
-            "unique": false
+            "unique": false,
+            "where": null
           }
         ],
         "unique_constraints": [
@@ -8861,56 +9081,64 @@
               "status"
             ],
             "name": "ix_preference_model_resolution",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "active"
             ],
             "name": "ix_preference_model_versions_active",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "channel_id"
             ],
             "name": "ix_preference_model_versions_channel_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "configuration_hash"
             ],
             "name": "ix_preference_model_versions_configuration_hash",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "dataset_id"
             ],
             "name": "ix_preference_model_versions_dataset_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "feature_schema_version"
             ],
             "name": "ix_preference_model_versions_feature_schema_version",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "status"
             ],
             "name": "ix_preference_model_versions_status",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "target"
             ],
             "name": "ix_preference_model_versions_target",
-            "unique": false
+            "unique": false,
+            "where": null
           }
         ],
         "unique_constraints": [
@@ -8988,14 +9216,16 @@
               "event_type"
             ],
             "name": "ix_proposal_events_event_type",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "proposal_id"
             ],
             "name": "ix_proposal_events_proposal_id",
-            "unique": false
+            "unique": false,
+            "where": null
           }
         ],
         "unique_constraints": []
@@ -9269,14 +9499,16 @@
               "candidate_image_id"
             ],
             "name": "ix_proposals_candidate_image_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "caption_slate_id"
             ],
             "name": "ix_proposals_caption_slate_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
@@ -9285,14 +9517,16 @@
               "id"
             ],
             "name": "ix_proposals_channel_created",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "channel_id"
             ],
             "name": "ix_proposals_channel_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
@@ -9301,49 +9535,56 @@
               "id"
             ],
             "name": "ix_proposals_channel_scheduled",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "external_post_id"
             ],
             "name": "ix_proposals_external_post_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "generation_run_id"
             ],
             "name": "ix_proposals_generation_run_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "planned_publish_at"
             ],
             "name": "ix_proposals_planned_publish_at",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "rights_decision"
             ],
             "name": "ix_proposals_rights_decision",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "scheduled_publish_at"
             ],
             "name": "ix_proposals_scheduled_publish_at",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "status"
             ],
             "name": "ix_proposals_status",
-            "unique": false
+            "unique": false,
+            "where": null
           }
         ],
         "unique_constraints": [
@@ -9483,7 +9724,8 @@
               "proposal_id"
             ],
             "name": "ix_publish_attempts_proposal_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
@@ -9492,14 +9734,16 @@
               "id"
             ],
             "name": "ix_publish_attempts_proposal_publisher_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "publisher"
             ],
             "name": "ix_publish_attempts_publisher",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
@@ -9508,14 +9752,16 @@
               "id"
             ],
             "name": "ix_publish_attempts_publisher_status_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "status"
             ],
             "name": "ix_publish_attempts_status",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
@@ -9523,7 +9769,8 @@
               "publisher"
             ],
             "name": "uq_publish_attempts_live_proposal_publisher",
-            "unique": true
+            "unique": true,
+            "where": "(status IN ('prepared', 'queued') AND submitted_at IS NULL AND completed_at IS NULL) OR (status = 'submitting' AND submitted_at IS NOT NULL AND completed_at IS NULL) OR (status = 'blocked_session' AND submitted_at IS NULL AND completed_at IS NOT NULL)"
           }
         ],
         "unique_constraints": [
@@ -9674,14 +9921,16 @@
               "capture_run_id"
             ],
             "name": "ix_raw_post_records_capture_run_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "external_post_id"
             ],
             "name": "ix_raw_post_records_external_post_id",
-            "unique": false
+            "unique": false,
+            "where": null
           }
         ],
         "unique_constraints": [
@@ -9921,42 +10170,48 @@
               "active"
             ],
             "name": "ix_representation_lookup",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "active"
             ],
             "name": "ix_representation_records_active",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "channel_id"
             ],
             "name": "ix_representation_records_channel_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "configuration_hash"
             ],
             "name": "ix_representation_records_configuration_hash",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "purpose"
             ],
             "name": "ix_representation_records_purpose",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "source_content_hash"
             ],
             "name": "ix_representation_records_source_content_hash",
-            "unique": false
+            "unique": false,
+            "where": null
           }
         ],
         "unique_constraints": [
@@ -10126,42 +10381,48 @@
               "id"
             ],
             "name": "ix_representation_set_item_checkpoint",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "channel_id"
             ],
             "name": "ix_representation_set_items_channel_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "representation_record_id"
             ],
             "name": "ix_representation_set_items_representation_record_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "representation_set_id"
             ],
             "name": "ix_representation_set_items_representation_set_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "source_content_hash"
             ],
             "name": "ix_representation_set_items_source_content_hash",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "status"
             ],
             "name": "ix_representation_set_items_status",
-            "unique": false
+            "unique": false,
+            "where": null
           }
         ],
         "unique_constraints": [
@@ -10373,56 +10634,64 @@
               "status"
             ],
             "name": "ix_representation_set_resolution",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "active"
             ],
             "name": "ix_representation_sets_active",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "channel_id"
             ],
             "name": "ix_representation_sets_channel_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "configuration_hash"
             ],
             "name": "ix_representation_sets_configuration_hash",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "plan_hash"
             ],
             "name": "ix_representation_sets_plan_hash",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "purpose"
             ],
             "name": "ix_representation_sets_purpose",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "scope"
             ],
             "name": "ix_representation_sets_scope",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "status"
             ],
             "name": "ix_representation_sets_status",
-            "unique": false
+            "unique": false,
+            "where": null
           }
         ],
         "unique_constraints": [
@@ -10595,42 +10864,48 @@
               "channel_id"
             ],
             "name": "ix_retrieval_evidence_records_channel_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "duplicate_cluster"
             ],
             "name": "ix_retrieval_evidence_records_duplicate_cluster",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "evidence_role"
             ],
             "name": "ix_retrieval_evidence_records_evidence_role",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "retrieval_channel"
             ],
             "name": "ix_retrieval_evidence_records_retrieval_channel",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "retrieval_run_id"
             ],
             "name": "ix_retrieval_evidence_records_retrieval_run_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "selected"
             ],
             "name": "ix_retrieval_evidence_records_selected",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
@@ -10639,7 +10914,8 @@
               "selected_rank"
             ],
             "name": "ix_retrieval_evidence_selected",
-            "unique": false
+            "unique": false,
+            "where": null
           }
         ],
         "unique_constraints": []
@@ -10774,28 +11050,32 @@
               "channel_id"
             ],
             "name": "ix_search_runs_channel_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "lease_expires_at"
             ],
             "name": "ix_search_runs_lease_expires_at",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "provider"
             ],
             "name": "ix_search_runs_provider",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "status"
             ],
             "name": "ix_search_runs_status",
-            "unique": false
+            "unique": false,
+            "where": null
           }
         ],
         "unique_constraints": []
@@ -10985,63 +11265,72 @@
               "agent_run_id"
             ],
             "name": "ix_shadow_editorial_decisions_agent_run_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "candidate_image_id"
             ],
             "name": "ix_shadow_editorial_decisions_candidate_image_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "channel_id"
             ],
             "name": "ix_shadow_editorial_decisions_channel_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "decision"
             ],
             "name": "ix_shadow_editorial_decisions_decision",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "diversity_cluster_key"
             ],
             "name": "ix_shadow_editorial_decisions_diversity_cluster_key",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "evaluator_version"
             ],
             "name": "ix_shadow_editorial_decisions_evaluator_version",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "label_source"
             ],
             "name": "ix_shadow_editorial_decisions_label_source",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "proposal_id"
             ],
             "name": "ix_shadow_editorial_decisions_proposal_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "training_eligible"
             ],
             "name": "ix_shadow_editorial_decisions_training_eligible",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
@@ -11050,7 +11339,8 @@
               "created_at"
             ],
             "name": "ix_shadow_editorial_lookup",
-            "unique": false
+            "unique": false,
+            "where": null
           }
         ],
         "unique_constraints": [
@@ -11137,7 +11427,8 @@
               "target_post_id"
             ],
             "name": "ix_similarity_edges_target_post_id",
-            "unique": false
+            "unique": false,
+            "where": null
           }
         ],
         "unique_constraints": []
@@ -11227,14 +11518,16 @@
               "channel_id"
             ],
             "name": "ix_style_profiles_channel_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "is_active"
             ],
             "name": "ix_style_profiles_is_active",
-            "unique": false
+            "unique": false,
+            "where": null
           }
         ],
         "unique_constraints": [
@@ -11304,7 +11597,8 @@
               "account_id"
             ],
             "name": "ix_sync_cursors_account_id",
-            "unique": false
+            "unique": false,
+            "where": null
           }
         ],
         "unique_constraints": [
@@ -11437,28 +11731,32 @@
               "account_id"
             ],
             "name": "ix_sync_runs_account_id",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "lease_expires_at"
             ],
             "name": "ix_sync_runs_lease_expires_at",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "status"
             ],
             "name": "ix_sync_runs_status",
-            "unique": false
+            "unique": false,
+            "where": null
           },
           {
             "columns": [
               "account_id"
             ],
             "name": "ux_sync_runs_account_running",
-            "unique": true
+            "unique": true,
+            "where": "status = 'running'"
           }
         ],
         "unique_constraints": []
@@ -11466,7 +11764,7 @@
     }
   },
   "contract_version": "runway-schema-contract-v1",
-  "fingerprint": "5cfb11651470bc3c0f5b115628a2c1cecbc82af93b46116612c0669f534ffd67",
+  "fingerprint": "2d7c38d9e7ea8ba5a38567340af2ceacd700dda9e962370d52457e265ecf5c30",
   "migration": "0017_publisher_browser_lease",
   "table_count": 68
 }

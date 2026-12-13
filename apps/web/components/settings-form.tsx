@@ -24,6 +24,15 @@ type SettingsFields = {
   duplicate_window_days: number;
 };
 
+const SETTINGS_FETCH_TIMEOUT_MS = 15_000;
+
+function isAbortOrTimeoutError(error: unknown) {
+  if (typeof error !== "object" || error === null || !("name" in error)) {
+    return false;
+  }
+  return error.name === "AbortError" || error.name === "TimeoutError";
+}
+
 function settingsMatchFields(settings: Settings, fields: SettingsFields) {
   return (
     settings.timezone === fields.timezone &&
@@ -128,6 +137,7 @@ export function SettingsForm({ initial }: { initial: Settings }) {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ fields }),
+        signal: AbortSignal.timeout(SETTINGS_FETCH_TIMEOUT_MS),
       });
       const payload = await readApiJson(response, {
         validate: isSettings,
@@ -141,14 +151,17 @@ export function SettingsForm({ initial }: { initial: Settings }) {
       });
       setStatus({ kind: "success", message: "Settings saved." });
     } catch (error) {
-      setUncertain(hasUncertainOutcome(error));
+      const timedOutOrAborted = isAbortOrTimeoutError(error);
+      setUncertain(timedOutOrAborted || hasUncertainOutcome(error));
       setStatus({
         kind: "error",
-        message: actionError(
-          error,
-          "Settings could not be saved. Check the local service and try again.",
-          "The save response could not be verified. Your entries are preserved; reload before trying again.",
-        ),
+        message: timedOutOrAborted
+          ? "The save timed out before Runway could verify it. Your entries are preserved; check the saved state before trying again."
+          : actionError(
+              error,
+              "Settings could not be saved. Check the local service and try again.",
+              "The save response could not be verified. Your entries are preserved; reload before trying again.",
+            ),
       });
     } finally {
       actionLock.current = false;
@@ -165,6 +178,7 @@ export function SettingsForm({ initial }: { initial: Settings }) {
     try {
       const response = await fetch(`${API_URL}/api/settings/full`, {
         cache: "no-store",
+        signal: AbortSignal.timeout(SETTINGS_FETCH_TIMEOUT_MS),
       });
       const payload = await readApiJson(response, {
         validate: isSettings,
@@ -191,10 +205,12 @@ export function SettingsForm({ initial }: { initial: Settings }) {
     } catch (error) {
       setStatus({
         kind: "error",
-        message: actionError(
-          error,
-          "Saved settings could not be checked. Your entries are still preserved.",
-        ),
+        message: isAbortOrTimeoutError(error)
+          ? "The settings check timed out. Your entries are still preserved; try checking again."
+          : actionError(
+              error,
+              "Saved settings could not be checked. Your entries are still preserved.",
+            ),
       });
     } finally {
       actionLock.current = false;
