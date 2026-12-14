@@ -236,6 +236,30 @@ says `refresh_expired` when the 180 days are gone.
 6. The same report is available to the web app as `GET /api/v1/doctor/platforms`
    (read-only, owner only).
 
+### Connecting an alternate account
+
+Runway can keep more than one account on the same platform. The safe order is:
+
+1. Sign in to the platform account you intend to add in the platform's own site or app before
+   starting consent. If the consent screen offers an account chooser, pick that account there.
+2. Start a fresh **Connect** from Runway. Do not reuse a callback link or state value from an
+   earlier attempt; every state is single-use and expires after ten minutes.
+3. After the callback, compare the handle, display name and avatar on the Accounts page with the
+   account you meant to add before enabling publishing or syncing anything important.
+4. A different platform identity creates a separate connected-account row and token. Reconnecting
+   the same identity updates that identity's existing row in the current workspace instead.
+5. A reconnect or enable-publishing flow is bound to the account it started from. If the consent
+   screen returns a different identity, Runway refuses it with `wrong_channel` rather than
+   attaching the grant to the original account.
+6. Two workspaces may connect the same platform identity independently; neither workspace may
+   hold two rows for the same platform and external identity.
+7. If the wrong account was connected, disconnect only that row, then repeat the consent with the
+   correct platform account. Never paste another account's token into the wrong row.
+
+Hosted installs can cap the number of non-disconnected connected accounts. If connect is refused
+with `quota_exceeded`, disconnect an account that is no longer needed or ask the owner to raise
+the plan limit; do not bypass the quota.
+
 ---
 
 ## 6. Turning on publishing
