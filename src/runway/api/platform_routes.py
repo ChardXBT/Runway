@@ -27,6 +27,7 @@ from runway.platforms.base import (
     ProviderError,
     TokenSet,
     iso_utc,
+    safe_error_summary,
 )
 from runway.platforms.capabilities import (
     YOUTUBE_ENGAGE_SCOPE,
@@ -502,7 +503,7 @@ def build_platform_router(database: Database, settings: Settings) -> APIRouter:
                 logger.warning("oauth token persistence failed for %s", platform, exc_info=True)
                 return fail("token_storage_failed")
         except ProviderError as exc:
-            logger.warning("oauth callback failed for %s: %s", platform, exc.detail)
+            logger.warning("oauth callback failed for %s: %s", platform, safe_error_summary(exc))
             return fail("exchange_failed")
         except Exception:  # noqa: BLE001
             logger.exception("oauth callback failed for %s", platform)
@@ -524,7 +525,10 @@ def build_platform_router(database: Database, settings: Settings) -> APIRouter:
         try:
             provider.fetch_identity(token)
         except ProviderError as exc:
-            raise HTTPException(status_code=400, detail=exc.detail) from exc
+            raise HTTPException(
+                status_code=400,
+                detail=safe_error_summary(exc, sensitive_values=[payload.access_token]),
+            ) from exc
         if token.expires_at is None and isinstance(provider, InstagramProvider):
             with contextlib.suppress(ProviderError):
                 token = provider.exchange_long_lived(token)
@@ -987,7 +991,7 @@ def build_platform_router(database: Database, settings: Settings) -> APIRouter:
         except InboxReplyForbidden as exc:
             raise HTTPException(status_code=403, detail=exc.detail) from exc
         except ProviderError as exc:
-            raise HTTPException(status_code=502, detail=exc.detail) from exc
+            raise HTTPException(status_code=502, detail=safe_error_summary(exc)) from exc
 
     @router.get("/drafts")
     def drafts_list(status: str | None = None) -> list[dict[str, object]]:
