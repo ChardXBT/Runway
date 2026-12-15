@@ -126,7 +126,7 @@ class GroupAssignRequest(BaseModel):
 
 
 class InboxStatusRequest(BaseModel):
-    status: Literal["new", "read", "answered", "escalated", "ignored"]
+    status: Literal["new", "read", "answered", "escalated", "ignored", "needs_verification"]
 
 
 class DraftTextRequest(BaseModel):
