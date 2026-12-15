@@ -9,6 +9,7 @@ from typing import Any
 
 from sqlalchemy import func, or_, select, update
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
 
 from runway.config import Settings
 from runway.db.base import Database
@@ -20,6 +21,7 @@ from runway.db.job_leases import (
     finish_owned_run,
     lease_claim_fields,
     new_owner_token,
+    owned_run_fence,
     run_lease_expired,
 )
 from runway.db.models import (
@@ -305,17 +307,30 @@ class SyncService:
                 return
 
             steps_to_run: list[tuple[str, Callable[[], dict[str, int]]]] = [
-                ("identity", lambda: self._step_identity(provider, account_id, token)),
-                ("content", lambda: self._step_content(provider, account_id, token)),
+                (
+                    "identity",
+                    lambda: self._step_identity(provider, account_id, token, (run_id, owner_token)),
+                ),
+                (
+                    "content",
+                    lambda: self._step_content(provider, account_id, token, (run_id, owner_token)),
+                ),
                 (
                     "content_metrics",
-                    lambda: self._step_content_metrics(provider, account_id, token),
+                    lambda: self._step_content_metrics(
+                        provider, account_id, token, (run_id, owner_token)
+                    ),
                 ),
                 (
                     "account_daily_metrics",
-                    lambda: self._step_daily_metrics(provider, account_id, token),
+                    lambda: self._step_daily_metrics(
+                        provider, account_id, token, (run_id, owner_token)
+                    ),
                 ),
-                ("comments", lambda: self._step_comments(provider, account_id, token)),
+                (
+                    "comments",
+                    lambda: self._step_comments(provider, account_id, token, (run_id, owner_token)),
+                ),
             ]
             for name, step in steps_to_run:
                 record: dict[str, Any] = {
@@ -475,8 +490,23 @@ class SyncService:
 
     # ------------------------------------------------------------------ steps
 
+    @staticmethod
+    def _fence(
+        session: Session,
+        lease: tuple[int, str] | None,
+    ) -> None:
+        if lease is None:
+            return
+        run_id, owner_token = lease
+        if not owned_run_fence(session, SyncRun, run_id, owner_token):
+            raise LeaseLost(f"sync run {run_id} lease is no longer owned")
+
     def _step_identity(
-        self, provider: PlatformProvider, account_id: int, token: TokenSet
+        self,
+        provider: PlatformProvider,
+        account_id: int,
+        token: TokenSet,
+        lease: tuple[int, str] | None = None,
     ) -> dict[str, int]:
         identity = provider.fetch_identity(token)
         totals: dict[str, int | float | None] = {}
@@ -491,6 +521,7 @@ class SyncService:
                 )
         now = utcnow()
         with self.database.session() as session:
+            self._fence(session, lease)
             account = session.get(ConnectedAccount, account_id)
             if account is None:
                 raise SyncAccountMissing(f"account {account_id} does not exist")
@@ -520,7 +551,11 @@ class SyncService:
         return {"items": 1, "quota_units": 1}
 
     def _step_content(
-        self, provider: PlatformProvider, account_id: int, token: TokenSet
+        self,
+        provider: PlatformProvider,
+        account_id: int,
+        token: TokenSet,
+        lease: tuple[int, str] | None = None,
     ) -> dict[str, int]:
         max_items = self.settings.platform_sync_max_content_items
         scope = "content"
@@ -533,12 +568,12 @@ class SyncService:
         page = provider.list_content(token, cursor=None, limit=min(50, max_items))
         quota += page.quota_units
         if page.items:
-            self._store_content_page(account_id, provider.platform.value, page.items)
+            self._store_content_page(account_id, provider.platform.value, page.items, lease=lease)
             items += len(page.items)
         head_next = page.next_cursor
 
         if stored.get("complete"):
-            self._link_published_targets(provider.platform.value)
+            self._link_published_targets(provider.platform.value, lease=lease)
             return {"items": items, "quota_units": quota}
 
         # Phase b: backfill. Resume from the stored page token, or continue from
@@ -567,23 +602,32 @@ class SyncService:
             cursor = page.next_cursor
             if not page.items:
                 break
-            self._store_content_page(account_id, provider.platform.value, page.items)
+            self._store_content_page(account_id, provider.platform.value, page.items, lease=lease)
             items += len(page.items)
         if cursor is None:
             self._store_cursor(
                 account_id,
                 scope,
                 {"complete": True, "completed_at": iso_utc(datetime.now(UTC))},
+                lease=lease,
             )
         else:
-            self._store_cursor(account_id, scope, {"resume": cursor})
-        self._link_published_targets(provider.platform.value)
+            self._store_cursor(account_id, scope, {"resume": cursor}, lease=lease)
+        self._link_published_targets(provider.platform.value, lease=lease)
         return {"items": items, "quota_units": quota}
 
-    def _store_content_page(self, account_id: int, platform: str, items: list[ContentItem]) -> None:
+    def _store_content_page(
+        self,
+        account_id: int,
+        platform: str,
+        items: list[ContentItem],
+        *,
+        lease: tuple[int, str] | None = None,
+    ) -> None:
         now = utcnow()
         external_ids = [item.external_id for item in items]
         with self.database.session() as session:
+            self._fence(session, lease)
             # One IN query prefetches every existing row for this page; the
             # per-item scalar lookup this replaces was the sync hot path.
             existing_by_external_id = {
@@ -633,9 +677,15 @@ class SyncService:
                     existing.last_seen_at = now
                     self._apply_metric_columns(existing, item.metrics)
 
-    def _link_published_targets(self, platform: str) -> None:
+    def _link_published_targets(
+        self,
+        platform: str,
+        *,
+        lease: tuple[int, str] | None = None,
+    ) -> None:
         """Link pending published draft targets once per run, not per page."""
         with self.database.session() as session:
+            self._fence(session, lease)
             pending = session.scalars(
                 select(DraftTarget).where(
                     DraftTarget.platform == platform,
@@ -698,7 +748,11 @@ class SyncService:
                 setattr(content, column, value)
 
     def _step_content_metrics(
-        self, provider: PlatformProvider, account_id: int, token: TokenSet
+        self,
+        provider: PlatformProvider,
+        account_id: int,
+        token: TokenSet,
+        lease: tuple[int, str] | None = None,
     ) -> dict[str, int]:
         with self.database.session() as session:
             rows = session.scalars(
@@ -717,6 +771,7 @@ class SyncService:
         now = utcnow()
         touched = 0
         with self.database.session() as session:
+            self._fence(session, lease)
             for row in session.scalars(
                 select(PlatformContent).where(
                     PlatformContent.account_id == account_id,
@@ -741,7 +796,11 @@ class SyncService:
         return {"items": touched, "quota_units": (len(external_ids) + 49) // 50}
 
     def _step_daily_metrics(
-        self, provider: PlatformProvider, account_id: int, token: TokenSet
+        self,
+        provider: PlatformProvider,
+        account_id: int,
+        token: TokenSet,
+        lease: tuple[int, str] | None = None,
     ) -> dict[str, int]:
         today = date.today()
         with self.database.session() as session:
@@ -758,6 +817,7 @@ class SyncService:
         metrics = provider.fetch_account_daily_metrics(token, since=since, until=today)
         now = utcnow()
         with self.database.session() as session:
+            self._fence(session, lease)
             for metric in metrics:
                 existing = session.scalar(
                     select(AccountMetricDay).where(
@@ -784,7 +844,11 @@ class SyncService:
         return {"items": len(metrics), "quota_units": 1 if metrics else 0}
 
     def _step_comments(
-        self, provider: PlatformProvider, account_id: int, token: TokenSet
+        self,
+        provider: PlatformProvider,
+        account_id: int,
+        token: TokenSet,
+        lease: tuple[int, str] | None = None,
     ) -> dict[str, int]:
         limit = self.settings.platform_sync_comment_content_limit
         if limit <= 0:
@@ -823,7 +887,12 @@ class SyncService:
                 if not page.items:
                     break
                 items += self._store_comments(
-                    account_id, provider.platform.value, content_id, page.items, now
+                    account_id,
+                    provider.platform.value,
+                    content_id,
+                    page.items,
+                    now,
+                    lease=lease,
                 )
                 cursor = page.next_cursor
                 if cursor is None:
@@ -837,9 +906,12 @@ class SyncService:
         content_id: int,
         items: list[CommentItem],
         now: datetime,
+        *,
+        lease: tuple[int, str] | None = None,
     ) -> int:
         stored = 0
         with self.database.session() as session:
+            self._fence(session, lease)
             for item in items:
                 existing = session.scalar(
                     select(CommentRecord).where(
@@ -912,8 +984,16 @@ class SyncService:
                 return None
             return value if isinstance(value, dict) and value else None
 
-    def _store_cursor(self, account_id: int, scope: str, cursor: dict[str, Any] | None) -> None:
+    def _store_cursor(
+        self,
+        account_id: int,
+        scope: str,
+        cursor: dict[str, Any] | None,
+        *,
+        lease: tuple[int, str] | None = None,
+    ) -> None:
         with self.database.session() as session:
+            self._fence(session, lease)
             row = session.scalar(
                 select(SyncCursor).where(
                     SyncCursor.account_id == account_id,

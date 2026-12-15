@@ -308,6 +308,79 @@ async def test_image_generation_late_failure_cannot_overwrite_recovery_evidence(
 
 
 @pytest.mark.asyncio
+async def test_image_generation_output_rows_cannot_commit_after_stale_recovery(
+    database: Database,
+    settings: Settings,
+) -> None:
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    class BlockingProvider(DeterministicMockImageProvider):
+        name = "blocking-success"
+
+        async def generate(self, request: ProviderRequest):
+            started.set()
+            await release.wait()
+            return await super().generate(request)
+
+    provider = BlockingProvider()
+
+    class Registry:
+        def get(self, name: str):
+            assert name == provider.name
+            return provider
+
+    service = ImageGenerationService(database, settings, registry=Registry())
+    task = asyncio.create_task(
+        service.generate(
+            CreativeBrief(
+                capability="text_to_image",
+                instruction="A focused person examining a red object at a desk",
+                seed=20260721,
+                width=640,
+                height=640,
+            ),
+            provider_name=provider.name,
+            output_count=1,
+        )
+    )
+    await asyncio.wait_for(started.wait(), timeout=5)
+    with database.session() as session:
+        search = session.scalar(
+            select(SearchRun)
+            .where(SearchRun.provider == f"generated:{provider.name}")
+            .order_by(SearchRun.id.desc())
+            .limit(1)
+        )
+        assert search is not None
+        search.lease_expires_at = datetime.now(UTC) - timedelta(seconds=1)
+        search.heartbeat_at = datetime.now(UTC) - timedelta(minutes=1)
+        search_id = search.id
+
+    assert recover_stale_search_runs(database, settings) == 1
+    release.set()
+    with pytest.raises(LeaseLost):
+        await task
+
+    with database.session() as session:
+        candidates = session.scalars(
+            select(CandidateImage).where(CandidateImage.search_run_id == search_id)
+        ).all()
+        lineage = session.scalars(
+            select(GeneratedAssetLineage).where(
+                GeneratedAssetLineage.candidate_image_id.in_(
+                    [candidate.id for candidate in candidates] or [-1]
+                )
+            )
+        ).all()
+        search = session.get(SearchRun, search_id)
+    assert candidates == []
+    assert lineage == []
+    assert search is not None
+    assert search.status == "failed"
+
+
+@pytest.mark.asyncio
 async def test_unknown_rights_reference_is_allowed_with_provenance(
     database: Database,
     settings: Settings,

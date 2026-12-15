@@ -12,7 +12,7 @@ from sqlalchemy import func, select
 from runway.config import Settings
 from runway.db import initialize_database
 from runway.db.base import Database
-from runway.db.job_leases import lease_claim_fields, new_owner_token
+from runway.db.job_leases import LeaseLost, complete_stale_run, lease_claim_fields, new_owner_token
 from runway.db.models import (
     AccountMetricDay,
     AccountMetricSnapshot,
@@ -25,6 +25,7 @@ from runway.db.models import (
 )
 from runway.platforms.base import (
     AuthorizationExpired,
+    ContentItem,
     ProviderError,
     RateLimited,
 )
@@ -486,3 +487,56 @@ def test_tiktok_comments_step_is_skipped_not_failed(sync_env) -> None:
     steps = json.loads(run.steps_json)
     comments_step = next(step for step in steps if step["step"] == "comments")
     assert comments_step["status"] == "skipped"
+
+
+def test_content_page_write_is_fenced_after_sync_recovery(sync_env) -> None:
+    _settings, database, _registry, service = sync_env
+    account = _account(database, "youtube")
+    owner = new_owner_token()
+    lease = lease_claim_fields(owner)
+    with database.session() as session:
+        run = SyncRun(
+            account_id=account.id,
+            trigger="manual",
+            status="running",
+            owner_token=owner,
+            heartbeat_at=lease["heartbeat_at"],
+            lease_expires_at=lease["lease_expires_at"],
+            lease_version=lease["lease_version"],
+        )
+        session.add(run)
+        session.flush()
+        run_id = run.id
+    item = ContentItem(
+        external_id="stale-write-check",
+        content_type="video",
+        title="must not commit",
+        published_at=datetime.now(UTC),
+        metrics={},
+        raw={},
+    )
+    with database.session() as session:
+        assert complete_stale_run(
+            session,
+            SyncRun,
+            run_id,
+            owner_token=owner,
+            lease_version=1,
+            values={"status": "failed", "completed_at": datetime.now(UTC)},
+        )
+
+    with pytest.raises(LeaseLost):
+        service._store_content_page(
+            account.id,
+            "youtube",
+            [item],
+            lease=(run_id, owner),
+        )
+
+    with database.session() as session:
+        assert (
+            session.scalar(
+                select(PlatformContent).where(PlatformContent.external_id == "stale-write-check")
+            )
+            is None
+        )

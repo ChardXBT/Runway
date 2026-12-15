@@ -16,6 +16,7 @@ from runway.db.job_leases import (
     finish_owned_run,
     lease_claim_fields,
     new_owner_token,
+    owned_run_fence,
 )
 from runway.db.models import (
     CandidateImage,
@@ -243,6 +244,7 @@ class ImageGenerationService:
                     await self._ingest_output(
                         generation_run_id=run_id,
                         search_run_id=search_run_id,
+                        owner_token=owner_token,
                         channel_id=channel_id,
                         output_path=output.path,
                         output_index=index,
@@ -328,6 +330,7 @@ class ImageGenerationService:
         *,
         generation_run_id: int,
         search_run_id: int,
+        owner_token: str,
         channel_id: int,
         output_path: Path,
         output_index: int,
@@ -365,6 +368,8 @@ class ImageGenerationService:
             features,
         )
         with self.database.session() as session:
+            if not owned_run_fence(session, SearchRun, search_run_id, owner_token):
+                raise LeaseLost(f"search run {search_run_id} lease is no longer owned")
             asset = session.scalar(
                 select(MediaAsset).where(MediaAsset.sha256 == features.sha256).limit(1)
             )
