@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import threading
+
 import pytest
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 
 from runway.capture.service import CaptureService
 from runway.config import Settings
@@ -18,6 +21,7 @@ from runway.intelligence.embeddings import (
     ActiveRepresentationResolver,
     DeterministicTextEmbeddingProvider,
     RepresentationProviderRegistry,
+    RepresentationResult,
     RepresentationStore,
     content_hash,
 )
@@ -283,3 +287,328 @@ def test_active_representation_resolution_is_channel_isolated(
         is None
     )
     assert store.diagnostics()["active_hits"] == 0
+
+
+@pytest.mark.parametrize("same_set_metadata", [True, False])
+def test_concurrent_exact_representation_creation_converges(
+    database: Database,
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+    same_set_metadata: bool,
+) -> None:
+    with database.session() as session:
+        channel_id = get_channel(session, settings.channel_handle).id
+    provider = DeterministicTextEmbeddingProvider()
+    store = RepresentationStore(database)
+    barrier = threading.Barrier(2)
+    real_as_bytes = RepresentationResult.as_bytes
+
+    def blocking_as_bytes(result: RepresentationResult) -> bytes:
+        barrier.wait(timeout=5)
+        return real_as_bytes(result)
+
+    monkeypatch.setattr(RepresentationResult, "as_bytes", blocking_as_bytes)
+    ids: list[int] = []
+    errors: list[BaseException] = []
+
+    def producer():
+        return provider.embed_text("same exact caption", purpose="caption_semantics")
+
+    def worker(worker_index: int) -> None:
+        try:
+            record = store.get_or_create(
+                channel_id=channel_id,
+                entity_type="post",
+                entity_id=4100,
+                field="caption",
+                modality="text",
+                purpose="caption_semantics",
+                provider=provider.name,
+                model=provider.model,
+                model_version=provider.version,
+                source_content_hash=content_hash("same exact caption"),
+                configuration_hash=provider.configuration_fingerprint,
+                producer=producer,
+                metadata={
+                    "representation_set_id": 1 if same_set_metadata or worker_index == 0 else 2
+                },
+            )
+            ids.append(record.id)
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(index,)) for index in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+
+    assert not errors
+    assert len(ids) == 2
+    assert ids[0] == ids[1]
+    with database.session() as session:
+        assert (
+            session.scalar(
+                select(RepresentationRecord).where(RepresentationRecord.entity_id == 4100)
+            )
+            is not None
+        )
+        assert (
+            len(
+                session.scalars(
+                    select(RepresentationRecord).where(RepresentationRecord.entity_id == 4100)
+                ).all()
+            )
+            == 1
+        )
+
+
+def test_identity_integrity_error_adopts_committed_exact_record(
+    database: Database,
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with database.session() as session:
+        channel_id = get_channel(session, settings.channel_handle).id
+    provider = DeterministicTextEmbeddingProvider()
+    result = provider.embed_text("committed exact caption", purpose="caption_semantics")
+    store = RepresentationStore(database)
+    existing = store.persist(
+        channel_id=channel_id,
+        entity_type="post",
+        entity_id=4500,
+        field="caption",
+        modality="text",
+        result=result,
+        source_content_hash=content_hash("committed exact caption"),
+    )
+
+    def raise_unique_conflict(session, **kwargs):
+        raise IntegrityError(
+            "INSERT INTO representation_records",
+            {},
+            Exception("UNIQUE constraint failed: representation identity"),
+        )
+
+    monkeypatch.setattr(store, "persist_in_session", raise_unique_conflict)
+    adopted = store.persist(
+        channel_id=channel_id,
+        entity_type="post",
+        entity_id=4500,
+        field="caption",
+        modality="text",
+        result=result,
+        source_content_hash=content_hash("committed exact caption"),
+    )
+
+    assert adopted.id == existing.id
+
+
+def test_representation_producer_identity_mismatch_still_fails_closed(
+    database: Database,
+    settings: Settings,
+) -> None:
+    with database.session() as session:
+        channel_id = get_channel(session, settings.channel_handle).id
+    provider = DeterministicTextEmbeddingProvider()
+    store = RepresentationStore(database)
+
+    def wrong_identity() -> RepresentationResult:
+        result = provider.embed_text("same exact caption", purpose="caption_semantics")
+        return RepresentationResult(
+            provider="unexpected-provider",
+            model=result.model,
+            version=result.version,
+            purpose=result.purpose,
+            vectors=result.vectors,
+            normalized=result.normalized,
+            configuration_hash=result.configuration_hash,
+        )
+
+    with pytest.raises(ValueError, match="unexpected identity"):
+        store.get_or_create(
+            channel_id=channel_id,
+            entity_type="post",
+            entity_id=4200,
+            field="caption",
+            modality="text",
+            purpose="caption_semantics",
+            provider=provider.name,
+            model=provider.model,
+            model_version=provider.version,
+            source_content_hash=content_hash("same exact caption"),
+            configuration_hash=provider.configuration_fingerprint,
+            producer=wrong_identity,
+        )
+    assert (
+        store.get_exact(
+            channel_id=channel_id,
+            entity_type="post",
+            entity_id=4200,
+            field="caption",
+            purpose="caption_semantics",
+            provider=provider.name,
+            model=provider.model,
+            model_version=provider.version,
+            source_content_hash=content_hash("same exact caption"),
+            configuration_hash=provider.configuration_fingerprint,
+        )
+        is None
+    )
+
+
+def test_representation_non_identity_integrity_failure_is_not_swallowed(
+    database: Database,
+) -> None:
+    provider = DeterministicTextEmbeddingProvider()
+    result = provider.embed_text("orphan caption", purpose="caption_semantics")
+    store = RepresentationStore(database)
+
+    with pytest.raises(IntegrityError):
+        store.persist(
+            channel_id=999999,
+            entity_type="post",
+            entity_id=4201,
+            field="caption",
+            modality="text",
+            result=result,
+            source_content_hash=content_hash("orphan caption"),
+        )
+
+
+def test_backfill_still_fails_closed_on_corrupt_planned_source_hash(
+    database: Database,
+    settings: Settings,
+) -> None:
+    CaptureService(database, settings).run_fixture()
+    service = RepresentationSetService(database, settings)
+    planned = service.plan_history("text")
+    set_id = int(planned["representation_set_id"])
+    with database.session() as session:
+        item = session.scalar(
+            select(RepresentationSetItem).where(
+                RepresentationSetItem.representation_set_id == set_id
+            )
+        )
+        assert item is not None
+        item.source_content_hash = "0" * 64
+
+    result = service.backfill(set_id, batch_size=1)
+
+    assert result["batch_failed"] == 1
+    with database.session() as session:
+        item = session.scalar(
+            select(RepresentationSetItem).where(
+                RepresentationSetItem.representation_set_id == set_id
+            )
+        )
+        assert item is not None
+        assert item.status == "failed"
+        assert "planned source content changed" in (item.error_summary or "")
+
+
+def test_concurrent_representation_partial_failure_preserves_valid_exact_record(
+    database: Database,
+    settings: Settings,
+) -> None:
+    with database.session() as session:
+        channel_id = get_channel(session, settings.channel_handle).id
+    provider = DeterministicTextEmbeddingProvider()
+    store = RepresentationStore(database)
+    barrier = threading.Barrier(2)
+    ids: list[int] = []
+    errors: list[BaseException] = []
+
+    def valid_producer() -> RepresentationResult:
+        barrier.wait(timeout=5)
+        return provider.embed_text("partial failure caption", purpose="caption_semantics")
+
+    def invalid_producer() -> RepresentationResult:
+        barrier.wait(timeout=5)
+        result = provider.embed_text("partial failure caption", purpose="caption_semantics")
+        return RepresentationResult(
+            provider="unexpected-provider",
+            model=result.model,
+            version=result.version,
+            purpose=result.purpose,
+            vectors=result.vectors,
+            normalized=result.normalized,
+            configuration_hash=result.configuration_hash,
+        )
+
+    def worker(producer) -> None:
+        try:
+            record = store.get_or_create(
+                channel_id=channel_id,
+                entity_type="post",
+                entity_id=4300,
+                field="caption",
+                modality="text",
+                purpose="caption_semantics",
+                provider=provider.name,
+                model=provider.model,
+                model_version=provider.version,
+                source_content_hash=content_hash("partial failure caption"),
+                configuration_hash=provider.configuration_fingerprint,
+                producer=producer,
+            )
+            ids.append(record.id)
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [
+        threading.Thread(target=worker, args=(valid_producer,)),
+        threading.Thread(target=worker, args=(invalid_producer,)),
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+
+    assert len(ids) == 1
+    assert len(errors) == 1
+    assert isinstance(errors[0], ValueError)
+    with database.session() as session:
+        rows = session.scalars(
+            select(RepresentationRecord).where(RepresentationRecord.entity_id == 4300)
+        ).all()
+        assert len(rows) == 1
+        assert rows[0].id == ids[0]
+
+
+def test_retry_after_duplicate_worker_ownership_expiry_reuses_exact_record(
+    database: Database,
+    settings: Settings,
+) -> None:
+    with database.session() as session:
+        channel_id = get_channel(session, settings.channel_handle).id
+    provider = DeterministicTextEmbeddingProvider()
+    store = RepresentationStore(database)
+    calls = 0
+
+    def producer() -> RepresentationResult:
+        nonlocal calls
+        calls += 1
+        return provider.embed_text("lease retry caption", purpose="caption_semantics")
+
+    def create() -> RepresentationRecord:
+        return store.get_or_create(
+            channel_id=channel_id,
+            entity_type="post",
+            entity_id=4400,
+            field="caption",
+            modality="text",
+            purpose="caption_semantics",
+            provider=provider.name,
+            model=provider.model,
+            model_version=provider.version,
+            source_content_hash=content_hash("lease retry caption"),
+            configuration_hash=provider.configuration_fingerprint,
+            producer=producer,
+        )
+
+    first = create()
+    retry = create()
+
+    assert retry.id == first.id
+    assert calls == 1
