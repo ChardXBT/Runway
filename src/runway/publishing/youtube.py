@@ -16,6 +16,7 @@ from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
+from io import BytesIO
 from pathlib import Path
 from typing import Any, Protocol, TypeVar, cast
 from urllib.parse import urljoin, urlparse, urlunparse
@@ -810,6 +811,64 @@ class PlaywrightYouTubeAdapter:
             finally:
                 context.close()
 
+    @staticmethod
+    def _perceptual_image_hash(data: bytes) -> tuple[int, tuple[float, float, float]] | None:
+        try:
+            with Image.open(BytesIO(data)) as image:
+                gray = list(image.convert("L").resize((32, 32)).tobytes())
+                rgb = list(image.convert("RGB").resize((16, 16)).tobytes())
+        except Exception:
+            return None
+        average = sum(gray) / len(gray)
+        result = 0
+        for pixel in gray:
+            result = (result << 1) | int(pixel >= average)
+        channels = cast(
+            tuple[float, float, float],
+            tuple(sum(rgb[offset::3]) / (len(rgb) // 3) for offset in range(3)),
+        )
+        return result, channels
+
+    @classmethod
+    def _image_identity_match(cls, images: Any, image_path: str) -> bool:
+        """Return true only for one visible thumbnail perceptually matching the local image.
+
+        A visible `img` alone proves only that some image exists. Screenshot bytes are compared
+        with the submitted file using a strict 32x32 average-hash distance plus mean RGB distance;
+        unreadable, wrong, missing, duplicate or ambiguous evidence fails closed.
+        """
+        try:
+            expected = cls._perceptual_image_hash(Path(image_path).read_bytes())
+        except OSError:
+            return False
+        if expected is None:
+            return False
+        try:
+            count = images.count()
+        except Exception:
+            return False
+        if count > 50:
+            return False
+        visible = []
+        for index in range(count):
+            try:
+                image = images.nth(index)
+                if image.is_visible():
+                    visible.append(image)
+            except Exception:
+                return False
+        if len(visible) != 1:
+            return False
+        try:
+            actual = cls._perceptual_image_hash(visible[0].screenshot(timeout=5_000))
+        except Exception:
+            return False
+        if actual is None:
+            return False
+        distance = (actual[0] ^ expected[0]).bit_count()
+        channel_distance = max(abs(a - b) for a, b in zip(actual[1], expected[1], strict=True))
+        return distance <= 32 and channel_distance <= 8
+
     def _verify_on_page(
         self,
         page: Any,
@@ -829,10 +888,7 @@ class PlaywrightYouTubeAdapter:
         image_match = False
         if unique_card:
             card = cards[0]
-            images = card.locator("img")
-            image_match = any(
-                images.nth(index).is_visible() for index in range(min(images.count(), 10))
-            )
+            image_match = self._image_identity_match(card.locator("img"), post.local_image_path)
             links = card.locator('a[href*="/post/"]')
             if links.count() > 0:
                 raw_url = links.first.get_attribute("href")
@@ -847,7 +903,7 @@ class PlaywrightYouTubeAdapter:
                 ("unique matching scheduled post", unique_card),
                 ("scheduled date", date_match),
                 ("scheduled time", time_match),
-                ("image thumbnail", image_match),
+                ("image identity evidence", image_match),
             )
             if not matched
         ]
