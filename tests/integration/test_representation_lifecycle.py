@@ -393,7 +393,8 @@ def test_identity_integrity_error_adopts_committed_exact_record(
                 "representation_records.entity_id, representation_records.field, "
                 "representation_records.purpose, representation_records.provider, "
                 "representation_records.model, representation_records.model_version, "
-                "representation_records.source_content_hash, representation_records.configuration_hash"
+                "representation_records.source_content_hash, "
+                "representation_records.configuration_hash"
             ),
         )
 
