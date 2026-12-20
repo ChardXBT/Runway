@@ -218,37 +218,6 @@ VERIFIABLE_PROPOSAL_STATUSES = frozenset(
 )
 
 
-def _browser_lease_expiry_upper_bound(heartbeat_at_epoch: float) -> float:
-    return (
-        heartbeat_at_epoch
-        + PUBLISHER_BROWSER_LEASE_TTL_SECONDS
-        + PUBLISHER_BROWSER_LEASE_CLOCK_TOLERANCE_SECONDS
-    )
-
-
-def _live_browser_lease_expiry(
-    value: object,
-    now_epoch: float,
-    heartbeat_at: object,
-) -> bool:
-    """Return whether a database expiry can represent a live lease.
-
-    SQLite type affinity does not enforce the REAL column type, so a corrupt row can
-    contain text. A live row also cannot expire more than one TTL after its own
-    heartbeat; checking that relationship, rather than only the wall clock, keeps the
-    corruption guard safe across system-clock adjustments.
-    """
-    if not isinstance(value, (int, float)) or not math.isfinite(value):
-        return False
-    if not isinstance(heartbeat_at, datetime):
-        return False
-    aware_heartbeat = (
-        heartbeat_at if heartbeat_at.tzinfo is not None else heartbeat_at.replace(tzinfo=UTC)
-    )
-    expiry = float(value)
-    return now_epoch < expiry <= _browser_lease_expiry_upper_bound(aware_heartbeat.timestamp())
-
-
 class YouTubeBrowserAdapter(Protocol):
     async def validate_session(self) -> PublisherSessionStatus: ...
 
@@ -1501,73 +1470,6 @@ class YouTubeBrowserPublisher:
             return await operation()
         finally:
             lease.release()
-
-    def _acquire_browser_publishing_lease(self, attempt_id: int) -> BrowserPublishingLease:
-        """Wait for and take the database-owned singleton browser lease.
-
-        The publisher primary key makes the database arbiter independent of process
-        identity. Expired rows are removed only by the transaction that inserts their
-        replacement; competing replacements conflict on that primary key, so exactly
-        one owner can believe it holds the browser at a time.
-        """
-        owner_token = secrets.token_urlsafe(48)
-        with self.database.session() as session:
-            if session.get(PublishAttempt, attempt_id) is None:
-                raise LookupError(f"publish attempt {attempt_id} not found")
-        while True:
-            try:
-                with self.database.session() as session:
-                    now_epoch = time.time()
-                    heartbeat_epoch = sqla_cast(
-                        func.strftime("%s", PublisherBrowserLease.heartbeat_at),
-                        Float,
-                    )
-                    session.execute(
-                        delete(PublisherBrowserLease).where(
-                            PublisherBrowserLease.publisher == self.publisher_name,
-                            or_(
-                                PublisherBrowserLease.expires_at_epoch <= now_epoch,
-                                func.typeof(PublisherBrowserLease.expires_at_epoch).not_in(
-                                    ("integer", "real")
-                                ),
-                                heartbeat_epoch.is_(None),
-                                PublisherBrowserLease.expires_at_epoch
-                                > heartbeat_epoch + _browser_lease_expiry_upper_bound(0.0),
-                            ),
-                        )
-                    )
-                    now = datetime.fromtimestamp(now_epoch, UTC)
-                    session.add(
-                        PublisherBrowserLease(
-                            publisher=self.publisher_name,
-                            owner_token=owner_token,
-                            attempt_id=attempt_id,
-                            acquired_at=now,
-                            heartbeat_at=now,
-                            expires_at_epoch=(now_epoch + PUBLISHER_BROWSER_LEASE_TTL_SECONDS),
-                        )
-                    )
-                    session.flush()
-                break
-            except IntegrityError as exc:
-                if (
-                    "unique constraint failed: publisher_browser_leases.publisher"
-                    not in str(exc).lower()
-                ):
-                    raise
-                time.sleep(PUBLISHER_BROWSER_LEASE_RETRY_SECONDS)
-            except OperationalError as exc:
-                if "locked" not in str(exc).lower():
-                    raise
-                time.sleep(PUBLISHER_BROWSER_LEASE_RETRY_SECONDS)
-        lease = BrowserPublishingLease(
-            self.database,
-            publisher=self.publisher_name,
-            owner_token=owner_token,
-            ttl_seconds=PUBLISHER_BROWSER_LEASE_TTL_SECONDS,
-        )
-        lease.start()
-        return lease
 
     async def validate_session(self) -> PublisherSessionStatus:
         if not self.settings.authorized_browser_ready:
