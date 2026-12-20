@@ -83,7 +83,11 @@ def initialize_database(settings: Settings) -> Database:
     settings.ensure_directories()
     run_migrations(settings)
     database = Database(settings)
-    verify_schema_contract(settings, database.engine)
+    try:
+        verify_schema_contract(settings, database.engine)
+    except BaseException:
+        database.engine.dispose()
+        raise
     with database.session() as session:
         channel = session.scalar(select(Channel).where(Channel.handle == settings.channel_handle))
         if channel is None:

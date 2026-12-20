@@ -106,13 +106,25 @@ def test_0012_upgrade_and_downgrade_preserve_existing_rows(tmp_path: Path) -> No
     engine.dispose()
 
 
-def test_initialize_database_rejects_partial_connected_accounts_table(tmp_path: Path) -> None:
+def test_initialize_database_rejects_partial_connected_accounts_table(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     settings = Settings(data_dir=tmp_path / "partial-creator-platform")
     settings.database_path.parent.mkdir(parents=True, exist_ok=True)
     engine = create_engine(settings.database_url)
     with engine.begin() as connection:
         connection.execute(text("CREATE TABLE connected_accounts (id INTEGER PRIMARY KEY)"))
     engine.dispose()
+
+    disposed = 0
+    real_dispose = type(engine).dispose
+
+    def record_dispose(self: object) -> None:
+        nonlocal disposed
+        disposed += 1
+        real_dispose(self)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(type(engine), "dispose", record_dispose)
 
     with pytest.raises(SchemaMismatchError) as excinfo:
         initialize_database(settings)
@@ -121,6 +133,7 @@ def test_initialize_database_rejects_partial_connected_accounts_table(tmp_path: 
     assert "schema" in message
     assert "connected_accounts" in message
     assert "platform" in message
+    assert disposed >= 1
 
 
 def test_initialize_database_preserves_compatible_connected_account_rows(tmp_path: Path) -> None:
