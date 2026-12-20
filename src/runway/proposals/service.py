@@ -853,64 +853,65 @@ class ProposalService:
     def approve(self, proposal_id: int) -> dict[str, object]:
         validate_database_id(proposal_id, name="proposal_id")
         decision_event_id: int | None = None
-        with self._schedule_lock:
-            timezone_name, default_time = self._schedule_config()
-            with self.database.immediate_session() as session:
-                proposal = self._get(session, proposal_id)
-                if not proposal.final_caption.strip():
-                    raise ValueError("proposal cannot be approved without a final caption")
-                candidate = session.get(CandidateImage, proposal.candidate_image_id)
-                media = session.get(MediaAsset, candidate.media_asset_id) if candidate else None
-                if candidate is None or media is None:
-                    raise ValueError("proposal cannot be approved without a local candidate image")
-                source = self.settings.resolved_data_dir / media.local_path
-                if not source.is_file():
-                    raise ValueError("approved media file is missing")
-                scheduled_for = claim_next_available_slot(
-                    session,
-                    proposal,
-                    timezone_name=timezone_name,
-                    default_time=default_time,
-                )
-                old_slot = proposal.scheduled_publish_at
-                proposal.scheduled_publish_at = scheduled_for.isoformat()
-                self._event(
-                    session,
-                    proposal.id,
-                    "schedule_slot_assigned",
-                    {"scheduled_publish_at": old_slot},
-                    {"scheduled_publish_at": proposal.scheduled_publish_at},
-                )
-                event = self._transition(
-                    session,
-                    proposal,
-                    ProposalStatus.APPROVED,
-                    "approved",
-                )
-                decision_event_id = event.id
-                proposal.approved_at = datetime.now(UTC)
-                proposal.rejected_at = None
-                extension = Path(media.local_path).suffix
-                relative = Path("media") / "approved" / f"{media.sha256}{extension}"
-                destination = self.settings.resolved_data_dir / relative
-                destination.parent.mkdir(parents=True, exist_ok=True)
-                if not destination.exists():
-                    shutil.copy2(source, destination)
-                media.kind = "approved"
-                media.local_path = relative.as_posix()
-                audit(
-                    session,
-                    "proposal_approved",
-                    "proposal",
-                    proposal.id,
-                    {
-                        "final_caption": proposal.final_caption,
-                        "scheduled_publish_at": proposal.scheduled_publish_at,
-                        "bot_posts_for_day": 1,
-                    },
-                )
-                generated_caption = proposal.recommended_caption
-                final_caption = proposal.final_caption
+        with self._schedule_lock, self.database.immediate_session() as session:
+            proposal = self._get(session, proposal_id)
+            channel = get_channel(session, self.settings.channel_handle)
+            timezone_name = channel.timezone
+            default_time = channel.default_post_time
+            if not proposal.final_caption.strip():
+                raise ValueError("proposal cannot be approved without a final caption")
+            candidate = session.get(CandidateImage, proposal.candidate_image_id)
+            media = session.get(MediaAsset, candidate.media_asset_id) if candidate else None
+            if candidate is None or media is None:
+                raise ValueError("proposal cannot be approved without a local candidate image")
+            source = self.settings.resolved_data_dir / media.local_path
+            if not source.is_file():
+                raise ValueError("approved media file is missing")
+            scheduled_for = claim_next_available_slot(
+                session,
+                proposal,
+                timezone_name=timezone_name,
+                default_time=default_time,
+            )
+            old_slot = proposal.scheduled_publish_at
+            proposal.scheduled_publish_at = scheduled_for.isoformat()
+            self._event(
+                session,
+                proposal.id,
+                "schedule_slot_assigned",
+                {"scheduled_publish_at": old_slot},
+                {"scheduled_publish_at": proposal.scheduled_publish_at},
+            )
+            event = self._transition(
+                session,
+                proposal,
+                ProposalStatus.APPROVED,
+                "approved",
+            )
+            decision_event_id = event.id
+            proposal.approved_at = datetime.now(UTC)
+            proposal.rejected_at = None
+            extension = Path(media.local_path).suffix
+            relative = Path("media") / "approved" / f"{media.sha256}{extension}"
+            destination = self.settings.resolved_data_dir / relative
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            if not destination.exists():
+                shutil.copy2(source, destination)
+            media.kind = "approved"
+            media.local_path = relative.as_posix()
+            audit(
+                session,
+                "proposal_approved",
+                "proposal",
+                proposal.id,
+                {
+                    "final_caption": proposal.final_caption,
+                    "scheduled_publish_at": proposal.scheduled_publish_at,
+                    "bot_posts_for_day": 1,
+                },
+            )
+            generated_caption = proposal.recommended_caption
+            final_caption = proposal.final_caption
         self._record_secondary_evidence(
             proposal_id,
             "accepted caption exposure",
@@ -967,104 +968,103 @@ class ProposalService:
         generated_caption = ""
         caption_changed = False
 
-        with self._schedule_lock:
-            timezone_name, default_time = self._schedule_config()
-            with self.database.immediate_session() as session:
-                proposal = self._get(session, proposal_id)
-                self._require_status(
-                    proposal,
-                    {ProposalStatus.NEEDS_REVIEW},
-                    "editorial acceptance",
-                )
-                candidate = session.get(CandidateImage, proposal.candidate_image_id)
-                media = session.get(MediaAsset, candidate.media_asset_id) if candidate else None
-                if candidate is None or media is None:
-                    raise ValueError("proposal cannot be accepted without a local candidate image")
-                source = self.settings.resolved_data_dir / media.local_path
-                if not source.is_file():
-                    raise ValueError(
-                        "proposal cannot be accepted because its local image is missing"
-                    )
-                scheduled_for = claim_next_available_slot(
-                    session,
-                    proposal,
-                    timezone_name=timezone_name,
-                    default_time=default_time,
-                )
+        with self._schedule_lock, self.database.immediate_session() as session:
+            proposal = self._get(session, proposal_id)
+            channel = get_channel(session, self.settings.channel_handle)
+            timezone_name = channel.timezone
+            default_time = channel.default_post_time
+            self._require_status(
+                proposal,
+                {ProposalStatus.NEEDS_REVIEW},
+                "editorial acceptance",
+            )
+            candidate = session.get(CandidateImage, proposal.candidate_image_id)
+            media = session.get(MediaAsset, candidate.media_asset_id) if candidate else None
+            if candidate is None or media is None:
+                raise ValueError("proposal cannot be accepted without a local candidate image")
+            source = self.settings.resolved_data_dir / media.local_path
+            if not source.is_file():
+                raise ValueError("proposal cannot be accepted because its local image is missing")
+            scheduled_for = claim_next_available_slot(
+                session,
+                proposal,
+                timezone_name=timezone_name,
+                default_time=default_time,
+            )
 
-                original_caption = proposal.final_caption
-                generated_caption = proposal.recommended_caption
-                caption_changed = cleaned != original_caption
-                if caption_changed:
-                    proposal.final_caption = cleaned
-                    edit_event = self._event(
-                        session,
-                        proposal.id,
-                        "caption_edited",
-                        {"final_caption": original_caption},
-                        {"final_caption": cleaned},
-                    )
-                    edit_event_id = edit_event.id
-                    audit(
-                        session,
-                        "caption_edited",
-                        "proposal",
-                        proposal.id,
-                        {"source": "editorial_accept"},
-                    )
-
-                old_slot = proposal.scheduled_publish_at
-                proposal.scheduled_publish_at = scheduled_for.isoformat()
-                self._event(
+            original_caption = proposal.final_caption
+            generated_caption = proposal.recommended_caption
+            caption_changed = cleaned != original_caption
+            if caption_changed:
+                proposal.final_caption = cleaned
+                edit_event = self._event(
                     session,
                     proposal.id,
-                    "schedule_slot_assigned",
-                    {"scheduled_publish_at": old_slot},
-                    {"scheduled_publish_at": proposal.scheduled_publish_at},
+                    "caption_edited",
+                    {"final_caption": original_caption},
+                    {"final_caption": cleaned},
                 )
-                approval_event = self._transition(
-                    session,
-                    proposal,
-                    ProposalStatus.APPROVED,
-                    "approved",
-                )
-                approval_event_id = approval_event.id
-                proposal.approved_at = datetime.now(UTC)
-                proposal.rejected_at = None
-
-                extension = Path(media.local_path).suffix
-                relative = Path("media") / "approved" / f"{media.sha256}{extension}"
-                destination = self.settings.resolved_data_dir / relative
-                destination.parent.mkdir(parents=True, exist_ok=True)
-                if not destination.exists():
-                    shutil.copy2(source, destination)
-                media.kind = "approved"
-                media.local_path = relative.as_posix()
-
-                self._transition(
-                    session,
-                    proposal,
-                    ProposalStatus.INTERNALLY_SCHEDULED,
-                    "internally_scheduled",
-                )
+                edit_event_id = edit_event.id
                 audit(
                     session,
-                    "proposal_approved",
+                    "caption_edited",
                     "proposal",
                     proposal.id,
-                    {
-                        "final_caption": proposal.final_caption,
-                        "scheduled_publish_at": proposal.scheduled_publish_at,
-                        "bot_posts_for_day": 1,
-                    },
+                    {"source": "editorial_accept"},
                 )
-                audit(
-                    session,
-                    "proposal_internally_scheduled",
-                    "proposal",
-                    proposal.id,
-                    {"network_action": False, "source": "editorial_accept"},
-                )
+
+            old_slot = proposal.scheduled_publish_at
+            proposal.scheduled_publish_at = scheduled_for.isoformat()
+            self._event(
+                session,
+                proposal.id,
+                "schedule_slot_assigned",
+                {"scheduled_publish_at": old_slot},
+                {"scheduled_publish_at": proposal.scheduled_publish_at},
+            )
+            approval_event = self._transition(
+                session,
+                proposal,
+                ProposalStatus.APPROVED,
+                "approved",
+            )
+            approval_event_id = approval_event.id
+            proposal.approved_at = datetime.now(UTC)
+            proposal.rejected_at = None
+
+            extension = Path(media.local_path).suffix
+            relative = Path("media") / "approved" / f"{media.sha256}{extension}"
+            destination = self.settings.resolved_data_dir / relative
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            if not destination.exists():
+                shutil.copy2(source, destination)
+            media.kind = "approved"
+            media.local_path = relative.as_posix()
+
+            self._transition(
+                session,
+                proposal,
+                ProposalStatus.INTERNALLY_SCHEDULED,
+                "internally_scheduled",
+            )
+            audit(
+                session,
+                "proposal_approved",
+                "proposal",
+                proposal.id,
+                {
+                    "final_caption": proposal.final_caption,
+                    "scheduled_publish_at": proposal.scheduled_publish_at,
+                    "bot_posts_for_day": 1,
+                },
+            )
+            audit(
+                session,
+                "proposal_internally_scheduled",
+                "proposal",
+                proposal.id,
+                {"network_action": False, "source": "editorial_accept"},
+            )
 
         if caption_changed:
             self._record_secondary_evidence(
