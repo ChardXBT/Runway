@@ -179,3 +179,23 @@ def test_eleventh_visible_image_is_not_ignored(tmp_path):
     visible = [FakeElement(True, compressed_thumbnail_bytes())]
     visible.extend(FakeElement(True, compressed_thumbnail_bytes()) for _ in range(10))
     assert image_receipt([FakeCard(visible)], path).verified is False
+
+
+def test_exif_oriented_jpeg_matches_rendered_thumbnail(tmp_path):
+    # Create an asymmetric image, store it rotated 90 degrees CCW with EXIF Orientation=6
+    # (which displays rotated 90 degrees CW, matching the upright rendered thumbnail).
+    upright = Image.new("RGB", (64, 48))
+    pixels = upright.load()
+    for y in range(48):
+        for x in range(64):
+            pixels[x, y] = (230 if x < 24 else 30, 200 if y < 24 else 40, 140)
+    stored = upright.rotate(90, expand=True)
+    exif = Image.Exif()
+    exif[0x0112] = 6
+    local_path = tmp_path / "exif-oriented.jpg"
+    stored.save(local_path, format="JPEG", quality=95, exif=exif.tobytes())
+
+    rendered = BytesIO()
+    upright.save(rendered, format="PNG")
+    card = FakeCard([FakeElement(True, rendered.getvalue())])
+    assert image_receipt([card], local_path).verified is True

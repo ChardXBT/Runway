@@ -22,7 +22,7 @@ from typing import Any, Protocol, TypeVar, cast
 from urllib.parse import urljoin, urlparse, urlunparse
 from zoneinfo import ZoneInfo
 
-from PIL import Image
+from PIL import Image, ImageOps
 from pydantic import BaseModel, Field
 from sqlalchemy import Float, delete, desc, func, or_, select, update
 from sqlalchemy import cast as sqla_cast
@@ -814,7 +814,8 @@ class PlaywrightYouTubeAdapter:
     @staticmethod
     def _perceptual_image_hash(data: bytes) -> tuple[int, tuple[float, float, float]] | None:
         try:
-            with Image.open(BytesIO(data)) as image:
+            with Image.open(BytesIO(data)) as raw_image:
+                image = ImageOps.exif_transpose(raw_image)
                 gray = list(image.convert("L").resize((32, 32)).tobytes())
                 rgb = list(image.convert("RGB").resize((16, 16)).tobytes())
         except Exception:
