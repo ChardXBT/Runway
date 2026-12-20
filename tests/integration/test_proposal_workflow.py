@@ -10,7 +10,7 @@ from runway.analysis.service import AnalysisService
 from runway.capture.service import CaptureService
 from runway.config import Settings
 from runway.db.base import Database
-from runway.db.job_leases import finish_owned_run, lease_claim_fields, new_owner_token
+from runway.db.job_leases import LeaseLost, finish_owned_run, lease_claim_fields, new_owner_token
 from runway.db.models import (
     AuditEvent,
     CandidateImage,
@@ -201,6 +201,44 @@ async def test_generation_normal_entrypoint_closes_crashed_lease_and_completes_o
         assert current_run.owner_token
         assert current_run.heartbeat_at is not None
         assert current_run.lease_expires_at is not None
+
+
+@pytest.mark.asyncio
+async def test_proposal_rows_cannot_commit_after_generation_recovery(
+    database: Database,
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    CaptureService(database, settings).run_fixture()
+    await AnalysisService(database, settings).analyze_history()
+    await StyleProfileService(database, settings).build()
+    await DiscoveryService(database, settings).discover(provider_name="fixture", dry_run=True)
+    service = ProposalService(database, settings)
+    original_generate = service.caption_service.generate
+
+    async def close_lease_after_caption(candidate_id: int):
+        captions = await original_generate(candidate_id)
+        with database.session() as session:
+            run = session.scalar(select(GenerationRun).order_by(GenerationRun.id.desc()).limit(1))
+            assert run is not None
+            run.status = "failed"
+            run.completed_at = datetime.now(UTC)
+            run.error_summary = "Recovered abandoned generation run without a valid lease."
+        return captions
+
+    monkeypatch.setattr(service.caption_service, "generate", close_lease_after_caption)
+
+    with pytest.raises(LeaseLost):
+        await service.generate_batch(days=1, start_date=date(2026, 3, 8))
+
+    with database.session() as session:
+        run = session.scalar(select(GenerationRun).order_by(GenerationRun.id.desc()).limit(1))
+        assert run is not None
+        proposals = session.scalars(
+            select(Proposal).where(Proposal.generation_run_id == run.id)
+        ).all()
+    assert run.status == "failed"
+    assert proposals == []
 
 
 @pytest.mark.asyncio
