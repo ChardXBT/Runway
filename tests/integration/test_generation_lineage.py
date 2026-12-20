@@ -378,6 +378,8 @@ async def test_image_generation_output_rows_cannot_commit_after_stale_recovery(
     assert lineage == []
     assert search is not None
     assert search.status == "failed"
+    generated_dir = settings.resolved_data_dir / "media" / "generated"
+    assert not generated_dir.exists() or list(generated_dir.rglob("*")) == []
 
 
 @pytest.mark.asyncio

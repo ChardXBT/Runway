@@ -361,12 +361,6 @@ class ImageGenerationService:
             rights_status="creator_owned",
             image_path=output_path,
         )
-        _stored, relative = content_addressed_copy(
-            output_path,
-            self.settings,
-            "generated",
-            features,
-        )
         with self.database.session() as session:
             if not owned_run_fence(session, SearchRun, search_run_id, owner_token):
                 raise LeaseLost(f"search run {search_run_id} lease is no longer owned")
@@ -374,6 +368,12 @@ class ImageGenerationService:
                 select(MediaAsset).where(MediaAsset.sha256 == features.sha256).limit(1)
             )
             if asset is None:
+                _stored, relative = content_addressed_copy(
+                    output_path,
+                    self.settings,
+                    "generated",
+                    features,
+                )
                 asset = MediaAsset(
                     kind="generated",
                     local_path=relative,
