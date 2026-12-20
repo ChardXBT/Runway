@@ -9,6 +9,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from runway.config import Settings
+from runway.intelligence.atomic_export import write_text_atomically
 
 EvaluationSplit = Literal[
     "development",
@@ -180,9 +181,9 @@ class DatasetRepository:
             "cases": self.randomized_blind_preferences(seed=seed),
             "instructions": "Record first, second, or tie for each case_id.",
         }
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        destination.write_text(
+        write_text_atomically(
+            destination,
             json.dumps(payload, indent=2, sort_keys=True) + "\n",
-            encoding="utf-8",
+            temporary_prefix="legacy-blind-review-",
         )
         return destination
