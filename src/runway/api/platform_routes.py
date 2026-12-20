@@ -23,6 +23,7 @@ from runway.db.models import (
     SyncRun,
     utcnow,
 )
+from runway.platforms.account_metadata import metadata_dict
 from runway.platforms.base import (
     ProviderError,
     TokenSet,
@@ -73,13 +74,7 @@ _PROVIDER_REVOCATION_OUTCOMES = frozenset({"revoked", "unsupported", "failed", "
 
 
 def _metadata_dict(raw: str | None) -> dict[str, object]:
-    try:
-        value = json.loads(raw or "{}")
-    except (TypeError, json.JSONDecodeError):
-        return {}
-    if not isinstance(value, dict):
-        return {}
-    return {str(key): item for key, item in value.items()}
+    return metadata_dict(raw)
 
 
 def _recorded_disconnect_outcome(metadata: dict[str, object]) -> tuple[str, bool] | None:
