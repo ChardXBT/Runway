@@ -13,6 +13,8 @@ from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from runway.intelligence.atomic_export import write_text_atomically
+
 DATABASE_ARCHIVE_NAME = "runway-database.db.gz"
 MEDIA_ARCHIVE_NAME = "runway-operational-media.zip"
 MANIFEST_NAME = "runway-database-manifest.json"
@@ -176,6 +178,11 @@ def create_release(
     commit_sha: str,
     branch: str,
 ) -> dict[str, Any]:
+    """Create a release in a fresh staging directory.
+
+    The manifest is replaced atomically, not the archive set as a whole.
+    The local staging manifest uses owner-only permissions on POSIX.
+    """
     source_database = source_database.resolve()
     data_root = data_root.resolve()
     output_directory.mkdir(parents=True, exist_ok=True)
@@ -230,9 +237,11 @@ def create_release(
             "logs, reports, backups, and migration rehearsals",
         ],
     }
-    manifest_path.write_text(
+    write_text_atomically(
+        manifest_path,
         json.dumps(manifest, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
+        temporary_prefix="runway-database-manifest-",
+        sync_directory=True,
     )
     verify_release(
         manifest_path=manifest_path,
