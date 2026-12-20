@@ -3,16 +3,20 @@ from __future__ import annotations
 import json
 import os
 import threading
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
 from sqlalchemy import event, func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from runway.capture.service import CaptureService
 from runway.config import Settings
 from runway.db.base import Database
 from runway.db.models import (
+    ActiveLearningBatch,
+    ActiveLearningSelection,
     BlindStudy,
     BlindStudyResponse,
     Channel,
@@ -269,6 +273,25 @@ def test_blind_export_is_deterministic_across_synthetic_channels_and_repeat_expo
         )
 
 
+def _active_learning_cases(count: int) -> list[ActiveLearningCase]:
+    return [
+        ActiveLearningCase(
+            entity_type="fixture",
+            entity_id=index,
+            group_key=f"group-{index}",
+            split="development",
+            target="caption",
+            uncertainty_score=0.9,
+            disagreement_score=0.5,
+            information_gain_score=0.5,
+            diversity_cluster=f"cluster-{index}",
+            reasons=["fixture", "unicode-ü"],
+            metadata={"scene": f"unicode-ü-{index}"},
+        )
+        for index in range(1, count + 1)
+    ]
+
+
 def test_blind_export_removes_compound_and_nested_provenance_metadata(
     database: Database,
     settings: Settings,
@@ -292,6 +315,7 @@ def test_blind_export_removes_compound_and_nested_provenance_metadata(
                 "zero": 0,
                 "negative": -1,
                 "false": False,
+                "none": None,
                 "null": None,
             }
         }
@@ -316,6 +340,7 @@ def test_blind_export_removes_compound_and_nested_provenance_metadata(
         "zero": 0,
         "negative": -1,
         "false": False,
+        "none": None,
         "null": None,
     }
 
@@ -786,3 +811,212 @@ def test_active_learning_export_overwrite_preserves_nested_unicode_content(
         "nested": {"zero": 0, "empty": []},
     }
     assert "unicode-ü" in raw
+
+
+def test_concurrent_identical_active_learning_selections_share_one_batch(
+    database: Database,
+    settings: Settings,
+) -> None:
+    CaptureService(database, settings).run_fixture()
+    service = ActiveLearningService(database, settings)
+    cases = _active_learning_cases(count=3)
+    barrier = threading.Barrier(3)
+
+    def before_flush(session: Session, flush_context: object, instances: object) -> None:
+        if any(isinstance(item, ActiveLearningBatch) for item in session.new):
+            barrier.wait(timeout=10)
+
+    event.listen(Session, "before_flush", before_flush)
+    results: list[dict[str, object]] = []
+    errors: list[Exception] = []
+
+    def worker() -> None:
+        try:
+            results.append(service.select(cases, target="caption", limit=3, seed=7))
+        except Exception as error:
+            errors.append(error)
+
+    threads = [threading.Thread(target=worker) for _ in range(2)]
+    try:
+        for thread in threads:
+            thread.start()
+        barrier.wait(timeout=10)
+        for thread in threads:
+            thread.join(timeout=20)
+    finally:
+        event.remove(Session, "before_flush", before_flush)
+
+    assert all(not thread.is_alive() for thread in threads)
+    assert errors == []
+    assert len(results) == 2
+    assert len({int(result["batch_id"]) for result in results}) == 1
+    assert len({str(result["batch_key"]) for result in results}) == 1
+    assert sorted(bool(result["created"]) for result in results) == [False, True]
+    assert {int(result["selection_count"]) for result in results} == {3}
+    with database.session() as session:
+        batches = session.scalars(select(ActiveLearningBatch)).all()
+    assert len(batches) == 1
+    assert batches[0].selection_count == 3
+
+
+def test_active_learning_integrity_fallback_does_not_hide_unrelated_errors(
+    database: Database,
+    settings: Settings,
+) -> None:
+    CaptureService(database, settings).run_fixture()
+    service = ActiveLearningService(database, settings)
+    cases = _active_learning_cases(count=1)
+
+    def before_flush(session: Session, flush_context: object, instances: object) -> None:
+        if any(isinstance(item, ActiveLearningBatch) for item in session.new):
+            raise IntegrityError(
+                "INSERT",
+                {},
+                Exception("UNIQUE constraint failed: unrelated_table.value"),
+            )
+
+    event.listen(Session, "before_flush", before_flush)
+    try:
+        with pytest.raises(IntegrityError, match="unrelated_table"):
+            service.select(cases, target="caption", limit=1, seed=7)
+    finally:
+        event.remove(Session, "before_flush", before_flush)
+
+    with database.session() as session:
+        assert session.scalar(select(func.count(ActiveLearningBatch.id))) == 0
+
+
+def test_active_learning_out_of_order_and_repeated_selection_share_one_batch(
+    database: Database,
+    settings: Settings,
+) -> None:
+    CaptureService(database, settings).run_fixture()
+    service = ActiveLearningService(database, settings)
+    cases = _active_learning_cases(count=5)
+    reordered = [cases[index] for index in (3, 0, 4, 1, 2)]
+
+    first = service.select(cases, target="caption", limit=4, seed=19)
+    repeated = service.select(reordered, target="caption", limit=4, seed=19)
+    repeated_again = service.select(cases, target="caption", limit=4, seed=19)
+
+    assert first["created"] is True
+    assert repeated["created"] is False
+    assert repeated_again["created"] is False
+    assert first["batch_id"] == repeated["batch_id"] == repeated_again["batch_id"]
+    assert first["batch_key"] == repeated["batch_key"] == repeated_again["batch_key"]
+    assert repeated["selections"] == repeated_again["selections"]
+    assert len(repeated["selections"]) == 4
+
+
+def _active_case(index: int = 1, metadata: dict[str, object] | None = None) -> ActiveLearningCase:
+    return ActiveLearningCase(
+        entity_type="fixture",
+        entity_id=index,
+        group_key=f"group-{index}",
+        split="development",
+        target="caption",
+        uncertainty_score=0.8,
+        disagreement_score=0.2,
+        information_gain_score=0.5,
+        diversity_cluster=f"cluster-{index}",
+        reasons=["fixture"],
+        metadata=metadata or {},
+    )
+
+
+@pytest.mark.parametrize("bad_number", [float("nan"), float("inf"), float("-inf")])
+@pytest.mark.parametrize(
+    "wrap",
+    [
+        lambda bad: {"bad_number": bad},
+        lambda bad: {"nested": {"bad_number": bad}},
+        lambda bad: {"list": [bad]},
+        lambda bad: {"tuple": (bad,)},
+    ],
+)
+def test_active_learning_case_rejects_nonfinite_metadata_containers(
+    bad_number: float,
+    wrap: Callable[[float], dict[str, object]],
+) -> None:
+    with pytest.raises(ValueError, match="non-finite"):
+        _active_case(metadata=wrap(bad_number))
+
+
+@pytest.mark.parametrize("bad_number", [float("nan"), float("inf"), float("-inf")])
+def test_active_learning_rejects_nonfinite_metadata_before_persistence(
+    database: Database,
+    settings: Settings,
+    bad_number: float,
+) -> None:
+    CaptureService(database, settings).run_fixture()
+    service = ActiveLearningService(database, settings)
+
+    with pytest.raises(ValueError):
+        service.select(
+            [_active_case(metadata={"nested": {"bad_number": bad_number}})],
+            target="caption",
+            limit=1,
+        )
+    with database.session() as session:
+        assert session.scalar(select(func.count(ActiveLearningSelection.id))) == 0
+
+
+@pytest.mark.parametrize("bad_number", [float("nan"), float("inf"), float("-inf")])
+def test_active_learning_export_never_writes_nonfinite_legacy_metadata(
+    database: Database,
+    settings: Settings,
+    tmp_path: Path,
+    bad_number: float,
+) -> None:
+    CaptureService(database, settings).run_fixture()
+    service = ActiveLearningService(database, settings)
+    selected = service.select([_active_case(metadata={"safe": 1})], target="caption", limit=1)
+    with database.session() as session:
+        row = session.scalar(select(ActiveLearningSelection))
+        assert row is not None
+        rationale = json.loads(row.rationale_json)
+        rationale["metadata"]["bad_number"] = bad_number
+        row.rationale_json = json.dumps(rationale, sort_keys=True)
+
+    output = tmp_path / "active-learning.json"
+    with pytest.raises(ValueError, match="not JSON compliant"):
+        service.export(int(selected["batch_id"]), output)
+    assert not output.exists()
+
+
+def test_active_learning_rejects_metadata_mutated_nonfinite_after_validation(
+    database: Database,
+    settings: Settings,
+) -> None:
+    CaptureService(database, settings).run_fixture()
+    service = ActiveLearningService(database, settings)
+    case = _active_case(metadata={"safe": 1})
+    case.metadata["nested"] = {"bad_number": float("nan")}
+
+    with pytest.raises(ValueError, match="not JSON compliant"):
+        service.select([case], target="caption", limit=1)
+    with database.session() as session:
+        assert session.scalar(select(func.count(ActiveLearningSelection.id))) == 0
+
+
+def test_active_learning_preserves_unicode_zero_and_empty_metadata(
+    database: Database,
+    settings: Settings,
+    tmp_path: Path,
+) -> None:
+    CaptureService(database, settings).run_fixture()
+    service = ActiveLearningService(database, settings)
+    metadata = {
+        "unicode": "café 🚀",
+        "zero": 0,
+        "negative_zero": -0.0,
+        "empty_dict": {},
+        "empty_list": [],
+        "false": False,
+        "none": None,
+    }
+    selected = service.select([_active_case(metadata=metadata)], target="caption", limit=1)
+    output = service.export(int(selected["batch_id"]), tmp_path / "active-learning.json")
+
+    exported = json.loads(output.read_text(encoding="utf-8"))
+    assert exported["selections"][0]["rationale"]["metadata"] == metadata
