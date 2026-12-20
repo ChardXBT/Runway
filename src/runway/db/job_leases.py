@@ -135,6 +135,36 @@ def finish_owned_run(
     return result.rowcount == 1
 
 
+def owned_run_fence(
+    session: Session,
+    model: JobRunModel,
+    run_id: int,
+    owner_token: str,
+) -> bool:
+    """Serialize a non-terminal artifact transaction behind current run ownership.
+
+    The no-op owner write takes the same row write lock as real updates. If stale
+    recovery already closed the run, the predicate matches no row; if recovery is
+    concurrent, SQLite serializes the writers and this transaction remains the
+    earlier owner-linearized write.
+    """
+
+    result = cast(
+        CursorResult[Any],
+        session.execute(
+            update(model)
+            .where(
+                model.id == run_id,
+                model.owner_token == owner_token,
+                model.status == RunStatus.RUNNING.value,
+                model.completed_at.is_(None),
+            )
+            .values(owner_token=owner_token)
+        ),
+    )
+    return result.rowcount == 1
+
+
 def update_owned_run(
     session: Session,
     model: JobRunModel,

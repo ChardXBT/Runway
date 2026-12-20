@@ -27,6 +27,9 @@ from runway.ranking.service import ranking_weights_json
 BASELINE_COMMIT = "876fe5f814b1a58f0d11b9eaf29f4c508f20595d"
 BASELINE_ID = "baseline-876fe5f"
 CASE_COUNT = 8
+# `git rev-parse HEAD` is a local object lookup that normally finishes in milliseconds.
+# Five seconds leaves room for a slow filesystem without letting a hung child stall the freeze.
+_GIT_REV_PARSE_TIMEOUT_SECONDS = 5
 
 
 def _json_hash(value: object) -> str:
@@ -39,13 +42,20 @@ def _file_hash(path: Path) -> str:
 
 
 def _git_sha(root: Path) -> str:
-    result = subprocess.run(
-        ["git", "rev-parse", "HEAD"],
-        cwd=root,
-        capture_output=True,
-        text=True,
-        check=True,
-    )
+    try:
+        result = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=_GIT_REV_PARSE_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(
+            f"git rev-parse HEAD exceeded the {_GIT_REV_PARSE_TIMEOUT_SECONDS}-second "
+            "timeout; the child was stopped and the baseline freeze cannot continue"
+        ) from exc
     return result.stdout.strip()
 
 

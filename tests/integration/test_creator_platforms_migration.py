@@ -2,11 +2,14 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
 from alembic.config import Config
 from sqlalchemy import create_engine, inspect, text
 
 from alembic import command
 from runway.config import Settings
+from runway.db import initialize_database
+from runway.db.bootstrap import SchemaMismatchError
 
 NEW_TABLES = {
     "connected_accounts",
@@ -85,7 +88,7 @@ def test_0012_upgrade_and_downgrade_preserve_existing_rows(tmp_path: Path) -> No
         assert connection.execute(text("SELECT count(*) FROM proposals")).scalar_one() == 1
         assert (
             connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-            == "0016_publisher_browser_lease"
+            == "0017_publisher_browser_lease"
         )
     engine.dispose()
 
@@ -101,3 +104,64 @@ def test_0012_upgrade_and_downgrade_preserve_existing_rows(tmp_path: Path) -> No
             == "0011_runtime_performance"
         )
     engine.dispose()
+
+
+def test_initialize_database_rejects_partial_connected_accounts_table(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = Settings(data_dir=tmp_path / "partial-creator-platform")
+    settings.database_path.parent.mkdir(parents=True, exist_ok=True)
+    engine = create_engine(settings.database_url)
+    with engine.begin() as connection:
+        connection.execute(text("CREATE TABLE connected_accounts (id INTEGER PRIMARY KEY)"))
+    engine.dispose()
+
+    disposed = 0
+    real_dispose = type(engine).dispose
+
+    def record_dispose(self: object) -> None:
+        nonlocal disposed
+        disposed += 1
+        real_dispose(self)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(type(engine), "dispose", record_dispose)
+
+    with pytest.raises(SchemaMismatchError) as excinfo:
+        initialize_database(settings)
+
+    message = str(excinfo.value)
+    assert "schema" in message
+    assert "connected_accounts" in message
+    assert "platform" in message
+    assert disposed >= 1
+
+
+def test_initialize_database_preserves_compatible_connected_account_rows(tmp_path: Path) -> None:
+    settings = Settings(data_dir=tmp_path / "compatible-creator-platform")
+    first = initialize_database(settings)
+    with first.engine.begin() as connection:
+        connection.execute(
+            text(
+                "INSERT INTO connected_accounts (platform, external_account_id, handle, "
+                "display_name, avatar_url, profile_url, account_type, status, granted_scopes_json, "
+                "token_ref, connected_at, last_verified_at, last_sync_at, last_sync_status, "
+                "last_error, metadata_json, created_at, updated_at) VALUES "
+                "('youtube', 'external-1', '@northwind', 'Northwind', NULL, NULL, 'channel', "
+                "'connected', '[]', 'token-ref-1', '2026-10-01 00:00:00', NULL, NULL, NULL, "
+                "NULL, '{}', '2026-10-01 00:00:00', '2026-10-01 00:00:00')"
+            )
+        )
+    first.engine.dispose()
+
+    second = initialize_database(settings)
+    try:
+        with second.engine.connect() as connection:
+            row = connection.execute(
+                text(
+                    "SELECT platform, external_account_id, token_ref FROM connected_accounts "
+                    "WHERE external_account_id='external-1'"
+                )
+            ).one()
+        assert tuple(row) == ("youtube", "external-1", "token-ref-1")
+    finally:
+        second.engine.dispose()

@@ -16,12 +16,13 @@ from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
+from io import BytesIO
 from pathlib import Path
 from typing import Any, Protocol, TypeVar, cast
 from urllib.parse import urljoin, urlparse, urlunparse
 from zoneinfo import ZoneInfo
 
-from PIL import Image
+from PIL import Image, ImageOps
 from pydantic import BaseModel, Field
 from sqlalchemy import Float, delete, desc, func, or_, select, update
 from sqlalchemy import cast as sqla_cast
@@ -137,6 +138,7 @@ class VerificationLineage:
 
     attempt_id: int
     attempt_payload_hash: str
+    attempt_status: str
     checked_payload_hash: str | None
 
 
@@ -159,10 +161,43 @@ T = TypeVar("T")
 # in another process (the CLI and the app share the database); older rows are
 # provably leftovers a crash can never finish.
 INTERRUPTED_SUBMISSION_GRACE = timedelta(minutes=15)
+INTERRUPTED_SUBMISSION_ERROR = (
+    "Submission was interrupted before a result was recorded; "
+    "verify the post on YouTube before retrying."
+)
 PUBLISHER_BROWSER_LEASE_TTL_SECONDS = 120.0
 PUBLISHER_BROWSER_LEASE_HEARTBEAT_SECONDS = 5.0
 PUBLISHER_BROWSER_LEASE_RETRY_SECONDS = 0.1
 PUBLISHER_BROWSER_LEASE_CLOCK_TOLERANCE_SECONDS = 1.0
+def _browser_lease_expiry_upper_bound(heartbeat_at_epoch: float) -> float:
+    return (
+        heartbeat_at_epoch
+        + PUBLISHER_BROWSER_LEASE_TTL_SECONDS
+        + PUBLISHER_BROWSER_LEASE_CLOCK_TOLERANCE_SECONDS
+    )
+
+
+def _live_browser_lease_expiry(
+    value: object,
+    now_epoch: float,
+    heartbeat_at: object,
+) -> bool:
+    """Return whether a database expiry can represent a live lease.
+
+    SQLite type affinity does not enforce the REAL column type, so a corrupt row can
+    contain text. A live row also cannot expire more than one TTL after its own
+    heartbeat; checking that relationship, rather than only the wall clock, keeps the
+    corruption guard safe across system-clock adjustments.
+    """
+    if not isinstance(value, (int, float)) or not math.isfinite(value):
+        return False
+    if not isinstance(heartbeat_at, datetime):
+        return False
+    aware_heartbeat = (
+        heartbeat_at if heartbeat_at.tzinfo is not None else heartbeat_at.replace(tzinfo=UTC)
+    )
+    expiry = float(value)
+    return now_epoch < expiry <= _browser_lease_expiry_upper_bound(aware_heartbeat.timestamp())
 VERIFIABLE_ATTEMPT_STATUSES = frozenset(
     {
         PublishAttemptStatus.SUBMITTING,
@@ -803,6 +838,65 @@ class PlaywrightYouTubeAdapter:
             finally:
                 context.close()
 
+    @staticmethod
+    def _perceptual_image_hash(data: bytes) -> tuple[int, tuple[float, float, float]] | None:
+        try:
+            with Image.open(BytesIO(data)) as raw_image:
+                image = ImageOps.exif_transpose(raw_image)
+                gray = list(image.convert("L").resize((32, 32)).tobytes())
+                rgb = list(image.convert("RGB").resize((16, 16)).tobytes())
+        except Exception:
+            return None
+        average = sum(gray) / len(gray)
+        result = 0
+        for pixel in gray:
+            result = (result << 1) | int(pixel >= average)
+        channels = cast(
+            tuple[float, float, float],
+            tuple(sum(rgb[offset::3]) / (len(rgb) // 3) for offset in range(3)),
+        )
+        return result, channels
+
+    @classmethod
+    def _image_identity_match(cls, images: Any, image_path: str) -> bool:
+        """Return true only for one visible thumbnail perceptually matching the local image.
+
+        A visible `img` alone proves only that some image exists. Screenshot bytes are compared
+        with the submitted file using a strict 32x32 average-hash distance plus mean RGB distance;
+        unreadable, wrong, missing, duplicate or ambiguous evidence fails closed.
+        """
+        try:
+            expected = cls._perceptual_image_hash(Path(image_path).read_bytes())
+        except OSError:
+            return False
+        if expected is None:
+            return False
+        try:
+            count = images.count()
+        except Exception:
+            return False
+        if count > 50:
+            return False
+        visible = []
+        for index in range(count):
+            try:
+                image = images.nth(index)
+                if image.is_visible():
+                    visible.append(image)
+            except Exception:
+                return False
+        if len(visible) != 1:
+            return False
+        try:
+            actual = cls._perceptual_image_hash(visible[0].screenshot(timeout=5_000))
+        except Exception:
+            return False
+        if actual is None:
+            return False
+        distance = (actual[0] ^ expected[0]).bit_count()
+        channel_distance = max(abs(a - b) for a, b in zip(actual[1], expected[1], strict=True))
+        return distance <= 32 and channel_distance <= 8
+
     def _verify_on_page(
         self,
         page: Any,
@@ -822,10 +916,7 @@ class PlaywrightYouTubeAdapter:
         image_match = False
         if unique_card:
             card = cards[0]
-            images = card.locator("img")
-            image_match = any(
-                images.nth(index).is_visible() for index in range(min(images.count(), 10))
-            )
+            image_match = self._image_identity_match(card.locator("img"), post.local_image_path)
             links = card.locator('a[href*="/post/"]')
             if links.count() > 0:
                 raw_url = links.first.get_attribute("href")
@@ -840,7 +931,7 @@ class PlaywrightYouTubeAdapter:
                 ("unique matching scheduled post", unique_card),
                 ("scheduled date", date_match),
                 ("scheduled time", time_match),
-                ("image thumbnail", image_match),
+                ("image identity evidence", image_match),
             )
             if not matched
         ]
@@ -1176,8 +1267,6 @@ class PlaywrightYouTubeAdapter:
 
 class BrowserLeaseAcquisitionCancelled(RuntimeError):
     """A waiting caller cancelled before it received the browser lease."""
-
-
 class BrowserPublishingLease:
     """A heartbeat-owned database lease for the singleton publisher browser."""
 
@@ -1406,6 +1495,73 @@ class YouTubeBrowserPublisher:
             return await operation()
         finally:
             lease.release()
+
+    def _acquire_browser_publishing_lease(self, attempt_id: int) -> BrowserPublishingLease:
+        """Wait for and take the database-owned singleton browser lease.
+
+        The publisher primary key makes the database arbiter independent of process
+        identity. Expired rows are removed only by the transaction that inserts their
+        replacement; competing replacements conflict on that primary key, so exactly
+        one owner can believe it holds the browser at a time.
+        """
+        owner_token = secrets.token_urlsafe(48)
+        with self.database.session() as session:
+            if session.get(PublishAttempt, attempt_id) is None:
+                raise LookupError(f"publish attempt {attempt_id} not found")
+        while True:
+            try:
+                with self.database.session() as session:
+                    now_epoch = time.time()
+                    heartbeat_epoch = sqla_cast(
+                        func.strftime("%s", PublisherBrowserLease.heartbeat_at),
+                        Float,
+                    )
+                    session.execute(
+                        delete(PublisherBrowserLease).where(
+                            PublisherBrowserLease.publisher == self.publisher_name,
+                            or_(
+                                PublisherBrowserLease.expires_at_epoch <= now_epoch,
+                                func.typeof(PublisherBrowserLease.expires_at_epoch).not_in(
+                                    ("integer", "real")
+                                ),
+                                heartbeat_epoch.is_(None),
+                                PublisherBrowserLease.expires_at_epoch
+                                > heartbeat_epoch + _browser_lease_expiry_upper_bound(0.0),
+                            ),
+                        )
+                    )
+                    now = datetime.fromtimestamp(now_epoch, UTC)
+                    session.add(
+                        PublisherBrowserLease(
+                            publisher=self.publisher_name,
+                            owner_token=owner_token,
+                            attempt_id=attempt_id,
+                            acquired_at=now,
+                            heartbeat_at=now,
+                            expires_at_epoch=(now_epoch + PUBLISHER_BROWSER_LEASE_TTL_SECONDS),
+                        )
+                    )
+                    session.flush()
+                break
+            except IntegrityError as exc:
+                if (
+                    "unique constraint failed: publisher_browser_leases.publisher"
+                    not in str(exc).lower()
+                ):
+                    raise
+                time.sleep(PUBLISHER_BROWSER_LEASE_RETRY_SECONDS)
+            except OperationalError as exc:
+                if "locked" not in str(exc).lower():
+                    raise
+                time.sleep(PUBLISHER_BROWSER_LEASE_RETRY_SECONDS)
+        lease = BrowserPublishingLease(
+            self.database,
+            publisher=self.publisher_name,
+            owner_token=owner_token,
+            ttl_seconds=PUBLISHER_BROWSER_LEASE_TTL_SECONDS,
+        )
+        lease.start()
+        return lease
 
     async def validate_session(self) -> PublisherSessionStatus:
         if not self.settings.authorized_browser_ready:
@@ -1973,6 +2129,187 @@ class YouTubeBrowserPublisher:
     def _refresh_attempt(session: Session, attempt: PublishAttempt) -> None:
         session.refresh(attempt)
 
+    @staticmethod
+    def _proposal_evidence_assignments(
+        receipt: BrowserScheduleReceipt,
+        *,
+        verified: bool,
+        now: datetime,
+    ) -> dict[str, Any]:
+        """Evidence a submission outcome may add without replacing committed evidence."""
+        assignments: dict[str, Any] = {}
+        if receipt.external_id:
+            assignments["external_post_id"] = func.coalesce(
+                Proposal.external_post_id,
+                receipt.external_id,
+            )
+        if receipt.external_url:
+            assignments["external_post_url"] = func.coalesce(
+                Proposal.external_post_url,
+                receipt.external_url,
+            )
+        if verified:
+            assignments["scheduled_verified_at"] = func.coalesce(
+                Proposal.scheduled_verified_at,
+                now,
+            )
+        return assignments
+
+    @staticmethod
+    def _conditional_proposal_transition(
+        session: Session,
+        proposal_id: int,
+        expected: ProposalStatus,
+        new: ProposalStatus,
+        *,
+        values: dict[str, Any],
+    ) -> bool:
+        """Move a proposal only while its committed status still matches."""
+        require_transition(expected, new)
+        assignments = {"status": new.value, **values}
+        result = cast(
+            CursorResult[Any],
+            session.execute(
+                update(Proposal)
+                .where(
+                    Proposal.id == proposal_id,
+                    Proposal.status == expected.value,
+                )
+                .values(**assignments)
+                .execution_options(synchronize_session=False)
+            ),
+        )
+        return result.rowcount == 1
+
+    def _apply_submission_outcome_to_proposal(
+        self,
+        session: Session,
+        proposal_id: int,
+        receipt: BrowserScheduleReceipt,
+        *,
+        attempt_id: int | None,
+        now: datetime,
+        source: str,
+        evidence_details: dict[str, object] | None = None,
+    ) -> tuple[str, str]:
+        """Apply a verified/unverified outcome without overwriting a newer state.
+
+        Proposal status writes are compare-and-set UPDATEs rather than writes of
+        an ORM object read before the external browser/verification wait. A
+        positive outcome may still complete the normal publish-unverified ->
+        externally-scheduled verification path, while a negative outcome never
+        regresses already confirmed external state. Conflicting or late evidence
+        is audited instead of being lost.
+        """
+        target = (
+            ProposalStatus.EXTERNALLY_SCHEDULED
+            if receipt.verified
+            else ProposalStatus.PUBLISH_UNVERIFIED
+        )
+        transition_sources = (
+            (
+                ProposalStatus.PUBLISHING,
+                ProposalStatus.PUBLISH_UNVERIFIED,
+            )
+            if receipt.verified
+            else (ProposalStatus.PUBLISHING,)
+        )
+        evidence_assignments = self._proposal_evidence_assignments(
+            receipt,
+            verified=receipt.verified,
+            now=now,
+        )
+        old_status: ProposalStatus | None = None
+        for expected in transition_sources:
+            if self._conditional_proposal_transition(
+                session,
+                proposal_id,
+                expected,
+                target,
+                values=evidence_assignments,
+            ):
+                old_status = expected
+                break
+
+        proposal = session.get(Proposal, proposal_id)
+        if proposal is None:
+            raise LookupError(f"proposal {proposal_id} not found")
+        resolution = "conflicting"
+        if old_status is not None:
+            session.refresh(proposal)
+            resolution = "transitioned"
+            session.add(
+                ProposalEvent(
+                    proposal_id=proposal.id,
+                    event_type=(
+                        "youtube_schedule_verified"
+                        if receipt.verified
+                        else "youtube_submission_unverified"
+                    ),
+                    old_value_json=json.dumps({"status": old_status.value}),
+                    new_value_json=json.dumps(
+                        {
+                            "status": target.value,
+                            "attempt_id": attempt_id,
+                            "external_id": receipt.external_id,
+                            "source": source,
+                            **(evidence_details or {}),
+                        }
+                    ),
+                )
+            )
+        elif proposal.status == target.value:
+            resolution = "confirmed"
+            if evidence_assignments:
+                evidence_result = cast(
+                    CursorResult[Any],
+                    session.execute(
+                        update(Proposal)
+                        .where(
+                            Proposal.id == proposal_id,
+                            Proposal.status == target.value,
+                        )
+                        .values(**evidence_assignments)
+                        .execution_options(synchronize_session=False)
+                    ),
+                )
+                if evidence_result.rowcount == 1:
+                    session.refresh(proposal)
+                else:
+                    session.refresh(proposal)
+                    if proposal.status != target.value:
+                        resolution = "conflicting"
+
+        details: dict[str, object] = {
+            "attempt_id": attempt_id,
+            "source": source,
+            "resolution": resolution,
+            "verified": receipt.verified,
+            "external_id": receipt.external_id,
+            "external_url": receipt.external_url,
+            "screenshots": receipt.screenshot_paths,
+            "detail": receipt.detail[:2000],
+        }
+        if source == "verification":
+            details["recovery_check"] = True
+        if evidence_details:
+            details.update(evidence_details)
+        if resolution == "conflicting":
+            details["committed_status"] = proposal.status
+            event_type = f"youtube_conflicting_{source}"
+        else:
+            event_type = (
+                "youtube_schedule_verified" if receipt.verified else "youtube_submission_unverified"
+            )
+        audit(
+            session,
+            event_type,
+            "proposal",
+            proposal.id,
+            details,
+        )
+        return proposal.status, resolution
+
     def _unsettled_attempts(self, session: Session, proposal_id: int) -> list[PublishAttempt]:
         return list(
             session.scalars(
@@ -2214,12 +2551,7 @@ class YouTubeBrowserPublisher:
                     PublishAttemptStatus.SUBMITTING,
                     PublishAttemptStatus.SUBMITTED_UNVERIFIED,
                     now=now,
-                    values={
-                        "error_summary": (
-                            "Submission was interrupted before a result was recorded; "
-                            "verify the post on YouTube before retrying."
-                        )
-                    },
+                    values={"error_summary": INTERRUPTED_SUBMISSION_ERROR},
                 )
                 if not claimed:
                     continue
@@ -2655,6 +2987,7 @@ class YouTubeBrowserPublisher:
         original attempt as late evidence instead of settling the replacement.
         """
         validate_database_id(proposal_id, name="proposal_id")
+        now = datetime.now(UTC)
         with self.database.session() as session:
             cast(
                 CursorResult[Any],
@@ -2760,49 +3093,61 @@ class YouTubeBrowserPublisher:
                     f"applying it to the replacement attempt: {receipt.detail}",
                 )
 
-            if receipt.verified:
-                if proposal.status in {
-                    ProposalStatus.PUBLISHING.value,
-                    ProposalStatus.PUBLISH_UNVERIFIED.value,
-                }:
-                    require_transition(
-                        proposal.status,
-                        ProposalStatus.EXTERNALLY_SCHEDULED,
-                    )
-                    proposal.status = ProposalStatus.EXTERNALLY_SCHEDULED.value
-                proposal.external_post_id = receipt.external_id or proposal.external_post_id
-                proposal.external_post_url = receipt.external_url or proposal.external_post_url
-                proposal.scheduled_verified_at = datetime.now(UTC)
-                audit(
+            assert current_attempt is not None
+            current_attempt_status = attempt_status_of(current_attempt)
+            if current_attempt_status is PublishAttemptStatus.SUBMITTING:
+                attempt_target = (
+                    PublishAttemptStatus.VERIFIED
+                    if receipt.verified
+                    else PublishAttemptStatus.SUBMITTED_UNVERIFIED
+                )
+                claimed = self._conditional_attempt_transition(
                     session,
-                    "youtube_schedule_verified",
-                    "proposal",
-                    proposal.id,
-                    {
-                        "attempt_id": lineage.attempt_id,
-                        "payload_hash": lineage.checked_payload_hash,
-                        "external_id": proposal.external_post_id,
-                        "screenshots": receipt.screenshot_paths,
+                    lineage.attempt_id,
+                    PublishAttemptStatus.SUBMITTING,
+                    attempt_target,
+                    now=now,
+                    values={
+                        "external_id": receipt.external_id,
+                        "external_url": receipt.external_url,
+                        "screenshot_paths_json": json.dumps(receipt.screenshot_paths),
+                        "error_summary": None if receipt.verified else receipt.detail[:2000],
                     },
                 )
-            elif proposal.status == ProposalStatus.PUBLISHING.value:
-                require_transition(
-                    proposal.status,
-                    ProposalStatus.PUBLISH_UNVERIFIED,
-                )
-                proposal.status = ProposalStatus.PUBLISH_UNVERIFIED.value
-                audit(
+                if not claimed:
+                    session.refresh(current_attempt)
+                    current_attempt_status = attempt_status_of(current_attempt)
+            else:
+                claimed = False
+            interrupted_recovery_placeholder = (
+                current_attempt_status is PublishAttemptStatus.SUBMITTED_UNVERIFIED
+                and current_attempt.error_summary == INTERRUPTED_SUBMISSION_ERROR
+            )
+            settled_during_verification = (
+                lineage.attempt_status == PublishAttemptStatus.SUBMITTING.value
+                and current_attempt_status is not PublishAttemptStatus.SUBMITTING
+                and not interrupted_recovery_placeholder
+            )
+            if not claimed and settled_during_verification:
+                self._record_late_outcome(
                     session,
-                    "youtube_submission_unverified",
-                    "proposal",
-                    proposal.id,
-                    {
-                        "attempt_id": lineage.attempt_id,
-                        "payload_hash": lineage.checked_payload_hash,
-                        "recovery_check": True,
-                    },
+                    current_attempt,
+                    current_attempt_status,
+                    kind="verification",
+                    detail=receipt.detail,
+                    receipt=receipt,
+                    extra_details={"payload_hash": lineage.checked_payload_hash},
                 )
-            return proposal.status, receipt.detail
+            final_status, _resolution = self._apply_submission_outcome_to_proposal(
+                session,
+                proposal_id,
+                receipt,
+                attempt_id=lineage.attempt_id,
+                now=now,
+                source="verification",
+                evidence_details={"payload_hash": lineage.checked_payload_hash},
+            )
+            return final_status, receipt.detail
 
     def attempt_status(self, attempt_id: int) -> dict[str, object]:
         validate_database_id(attempt_id, name="attempt_id")
@@ -2963,6 +3308,7 @@ class YouTubeBrowserPublisher:
             return post, VerificationLineage(
                 attempt_id=attempt.id,
                 attempt_payload_hash=attempt.payload_hash,
+                attempt_status=attempt_status_of(attempt).value,
                 checked_payload_hash=checked_payload_hash,
             )
 
@@ -3473,40 +3819,6 @@ class YouTubeBrowserPublisher:
     ) -> PublishResult:
         now = datetime.now(UTC)
         with self.database.session() as session:
-            attempt = session.get(PublishAttempt, attempt_id)
-            if attempt is None:
-                raise LookupError(f"publish attempt {attempt_id} not found")
-            proposal = session.get(Proposal, attempt.proposal_id)
-            if proposal is None:
-                raise LookupError(f"proposal {attempt.proposal_id} not found")
-            current = attempt_status_of(attempt)
-            if current is not PublishAttemptStatus.SUBMITTING:
-                # Another process (CLI vs app) settled this still-live
-                # submission first (interrupted-submission recovery). Its
-                # state stays as recorded; only the human verify path moves it
-                # forward. The receipt is kept as evidence instead of lost.
-                self._record_late_outcome(
-                    session,
-                    attempt,
-                    current,
-                    kind="receipt",
-                    detail=receipt.detail,
-                    receipt=receipt,
-                )
-                return PublishResult(
-                    proposal_id=proposal.id,
-                    status=proposal.status,
-                    external_id=receipt.external_id,
-                    detail=(
-                        f"publish attempt {attempt.id} was already {current.value} "
-                        f"when its receipt arrived; recorded for review: {receipt.detail}"
-                    ),
-                )
-            target = (
-                ProposalStatus.EXTERNALLY_SCHEDULED
-                if receipt.verified
-                else ProposalStatus.PUBLISH_UNVERIFIED
-            )
             attempt_target = (
                 PublishAttemptStatus.VERIFIED
                 if receipt.verified
@@ -3522,13 +3834,21 @@ class YouTubeBrowserPublisher:
                     "external_id": receipt.external_id,
                     "external_url": receipt.external_url,
                     "screenshot_paths_json": json.dumps(receipt.screenshot_paths),
-                    "error_summary": None if receipt.verified else receipt.detail,
+                    "error_summary": None if receipt.verified else receipt.detail[:2000],
                 },
             )
             if not claimed:
-                self._refresh_attempt(session, attempt)
-                session.refresh(proposal)
+                attempt = session.get(PublishAttempt, attempt_id)
+                if attempt is None:
+                    raise LookupError(f"publish attempt {attempt_id} not found")
+                proposal = session.get(Proposal, attempt.proposal_id)
+                if proposal is None:
+                    raise LookupError(f"proposal {attempt.proposal_id} not found")
                 current = attempt_status_of(attempt)
+                # Another process (CLI vs app, or human verification) settled
+                # this still-live submission first. Its committed state stays
+                # authoritative here; the receipt is kept as evidence instead of
+                # lost or written over that state.
                 self._record_late_outcome(
                     session,
                     attempt,
@@ -3546,53 +3866,30 @@ class YouTubeBrowserPublisher:
                         f"when its receipt arrived; recorded for review: {receipt.detail}"
                     ),
                 )
-            self._refresh_attempt(session, attempt)
-            require_transition(proposal.status, target)
-            old_status = proposal.status
-            proposal.status = target.value
-            proposal.external_post_id = receipt.external_id
-            proposal.external_post_url = receipt.external_url
-            if receipt.verified:
-                proposal.scheduled_verified_at = now
-            session.add(
-                ProposalEvent(
-                    proposal_id=proposal.id,
-                    event_type=(
-                        "youtube_schedule_verified"
-                        if receipt.verified
-                        else "youtube_submission_unverified"
-                    ),
-                    old_value_json=json.dumps({"status": old_status}),
-                    new_value_json=json.dumps(
-                        {
-                            "status": target.value,
-                            "attempt_id": attempt.id,
-                            "external_id": receipt.external_id,
-                        }
-                    ),
-                )
-            )
-            audit(
+
+            attempt = session.get(PublishAttempt, attempt_id)
+            if attempt is None:
+                raise LookupError(f"publish attempt {attempt_id} not found")
+            final_status, resolution = self._apply_submission_outcome_to_proposal(
                 session,
-                (
-                    "youtube_schedule_verified"
-                    if receipt.verified
-                    else "youtube_submission_unverified"
-                ),
-                "proposal",
-                proposal.id,
-                {
-                    "attempt_id": attempt.id,
-                    "external_id": receipt.external_id,
-                    "screenshots": receipt.screenshot_paths,
-                },
+                attempt.proposal_id,
+                receipt,
+                attempt_id=attempt.id,
+                now=now,
+                source="receipt",
             )
-            proposal_id = proposal.id
+            detail = receipt.detail
+            if resolution == "conflicting":
+                detail = (
+                    f"{receipt.detail} Committed proposal status {final_status} was "
+                    "preserved; the receipt was recorded as conflicting evidence."
+                )
+            proposal_id = attempt.proposal_id
         return PublishResult(
             proposal_id=proposal_id,
-            status=target.value,
+            status=final_status,
             external_id=receipt.external_id,
-            detail=receipt.detail,
+            detail=detail,
         )
 
     def _record_late_outcome(
@@ -3628,7 +3925,13 @@ class YouTubeBrowserPublisher:
                 attempt.external_id = receipt.external_id
             if attempt.external_url is None:
                 attempt.external_url = receipt.external_url
-            if receipt.screenshot_paths and not json.loads(attempt.screenshot_paths_json or "[]"):
+            try:
+                has_screenshot_paths = bool(json.loads(attempt.screenshot_paths_json or "[]"))
+            except (TypeError, json.JSONDecodeError):
+                # Corrupt stored evidence is treated as potentially present rather
+                # than overwritten; the new receipt remains in the audit details.
+                has_screenshot_paths = True
+            if receipt.screenshot_paths and not has_screenshot_paths:
                 attempt.screenshot_paths_json = json.dumps(receipt.screenshot_paths)
         note = f"Late {outcome} after the attempt was {current.value}: {detail}"
         attempt.error_summary = (

@@ -1,7 +1,7 @@
 """Add the cross-process publisher browser lease.
 
-Revision ID: 0016_publisher_browser_lease
-Revises: 0015_lineup_slot_claims
+Revision ID: 0017_publisher_browser_lease
+Revises: 0016_representation_backfill_claims
 """
 
 from __future__ import annotations
@@ -10,8 +10,8 @@ import sqlalchemy as sa
 
 from alembic import op
 
-revision = "0016_publisher_browser_lease"
-down_revision = "0015_lineup_slot_claims"
+revision = "0017_publisher_browser_lease"
+down_revision = "0016_representation_backfill_claims"
 branch_labels = None
 depends_on = None
 
