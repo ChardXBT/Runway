@@ -387,7 +387,14 @@ def test_identity_integrity_error_adopts_committed_exact_record(
         raise IntegrityError(
             "INSERT INTO representation_records",
             {},
-            Exception("UNIQUE constraint failed: representation identity"),
+            Exception(
+                "UNIQUE constraint failed: "
+                "representation_records.channel_id, representation_records.entity_type, "
+                "representation_records.entity_id, representation_records.field, "
+                "representation_records.purpose, representation_records.provider, "
+                "representation_records.model, representation_records.model_version, "
+                "representation_records.source_content_hash, representation_records.configuration_hash"
+            ),
         )
 
     monkeypatch.setattr(store, "persist_in_session", raise_unique_conflict)
