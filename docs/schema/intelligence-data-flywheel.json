@@ -5772,6 +5772,20 @@
           },
           {
             "default": null,
+            "name": "lease_expires_at",
+            "nullable": true,
+            "primary_key": 0,
+            "type": "DATETIME"
+          },
+          {
+            "default": null,
+            "name": "lease_owner",
+            "nullable": true,
+            "primary_key": 0,
+            "type": "VARCHAR(64)"
+          },
+          {
+            "default": null,
             "name": "model",
             "nullable": false,
             "primary_key": 0,
@@ -11764,7 +11778,7 @@
     }
   },
   "contract_version": "runway-schema-contract-v1",
-  "fingerprint": "2d7c38d9e7ea8ba5a38567340af2ceacd700dda9e962370d52457e265ecf5c30",
-  "migration": "0017_publisher_browser_lease",
+  "fingerprint": "b2dd8a811821441cd098346cfbb7088136a3bc3acb6216f5840fb1658a19f087",
+  "migration": "0018_agent_run_leases",
   "table_count": 68
 }
