@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from runway.evaluation.datasets import CaseLabel, DatasetRepository
-from runway.evaluation.reports import write_json, write_markdown
+from runway.evaluation.reports import write_holdout_marker, write_json, write_markdown
 from runway.evaluation.scoring import (
     DEFAULT_WEIGHTS,
     aggregate_case_metrics,
@@ -211,7 +211,7 @@ class ExperimentRunner:
             "use_count": 1,
             "model_calls_during_scoring": 0,
         }
-        write_json(marker, result)
+        write_holdout_marker(marker, result)
         write_markdown(
             self.artifact_root / "holdout-result.md",
             "Runway Locked Holdout",
