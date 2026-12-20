@@ -209,6 +209,7 @@ def _confirm_attempt_in_independent_process(
     def bypass_lease(
         _publisher: YouTubeBrowserPublisher,
         _attempt_id: int,
+        _cancel_event: threading.Event | None = None,
     ) -> BypassedLease:
         return BypassedLease()
 
@@ -300,9 +301,10 @@ def _queue_coordinator_in_independent_process(
         def witnessed_acquire(
             publisher: YouTubeBrowserPublisher,
             attempt_id: int,
+            cancel_event: threading.Event | None = None,
         ) -> BrowserPublishingLease:
             lease_attempt_events[worker_index].set()
-            return original_acquire(publisher, attempt_id)
+            return original_acquire(publisher, attempt_id, cancel_event)
 
         YouTubeBrowserPublisher._acquire_browser_publishing_lease = witnessed_acquire  # type: ignore[method-assign]
         process_settings = Settings(
@@ -357,6 +359,128 @@ def _queue_coordinator_in_independent_process(
         results.put(
             {
                 "worker": worker_index,
+                "error": type(exc).__name__,
+                "message": str(exc),
+                "traceback": traceback.format_exc(),
+            }
+        )
+
+
+def _browser_operation_in_independent_process(
+    data_dir: str,
+    operation: str,
+    proposal_id: int,
+    lease_attempted: Any,
+    browser_entered: Any,
+    results: Any,
+) -> None:
+    """Run one public read-only browser entry point in a fresh process.
+
+    The acquisition witness proves whether the operation even reaches the database
+    serialization guard; the adapter witness proves whether Chromium work begins
+    while the parent process still owns that guard.
+    """
+
+    class CrossProcessAdapter(FakeYouTubeAdapter):
+        def __init__(self) -> None:
+            super().__init__()
+            self.database: Database | None = None
+            self.lease_states: list[dict[str, object]] = []
+
+        def record_browser_lease(self) -> None:
+            assert self.database is not None
+            with self.database.session() as session:
+                lease = session.get(
+                    PublisherBrowserLease,
+                    YouTubeBrowserPublisher.publisher_name,
+                )
+            self.lease_states.append(
+                {
+                    "present": lease is not None,
+                    "attempt_id": lease.attempt_id if lease is not None else None,
+                    "owner_token_present": lease is not None and bool(lease.owner_token),
+                }
+            )
+
+        async def validate_session(self) -> PublisherSessionStatus:
+            self.record_browser_lease()
+            browser_entered.set()
+            return await super().validate_session()
+
+        async def validate_channel_access(
+            self,
+            channel_url: str,
+        ) -> PublisherSessionStatus:
+            self.record_browser_lease()
+            browser_entered.set()
+            return await super().validate_channel_access(channel_url)
+
+        async def verify(self, post: PreparedPost) -> BrowserScheduleReceipt:
+            self.record_browser_lease()
+            browser_entered.set()
+            return await super().verify(post)
+
+    try:
+        original_acquire = YouTubeBrowserPublisher._acquire_browser_publishing_lease
+
+        def witnessed_acquire(
+            publisher: YouTubeBrowserPublisher,
+            attempt_id: int | None = None,
+            cancel_event: threading.Event | None = None,
+        ) -> BrowserPublishingLease:
+            lease_attempted.set()
+            return original_acquire(publisher, attempt_id, cancel_event)
+
+        YouTubeBrowserPublisher._acquire_browser_publishing_lease = witnessed_acquire  # type: ignore[method-assign]
+        youtube_module.PUBLISHER_BROWSER_LEASE_RETRY_SECONDS = 0.01
+        process_settings = _authorized_settings(
+            Settings(
+                data_dir=Path(data_dir),
+                discovery_secondary_topics="",
+            )
+        )
+        process_database = Database(process_settings)
+        try:
+            adapter = CrossProcessAdapter()
+            adapter.database = process_database
+            publisher = YouTubeBrowserPublisher(
+                process_database,
+                process_settings,
+                adapter,
+            )
+
+            async def run_operation() -> str:
+                if operation == "validate_session":
+                    status = await publisher.validate_session()
+                    return f"valid={status.valid}"
+                if operation == "validate_channel_access":
+                    status = await publisher.validate_channel_access(
+                        process_settings.publisher_channel_url
+                    )
+                    return f"valid={status.valid}"
+                if operation == "prepare_attempt":
+                    preparation = await publisher.prepare_attempt(proposal_id)
+                    return preparation.status
+                if operation == "verify_scheduled_post":
+                    verification = await publisher.verify_scheduled_post(proposal_id)
+                    return verification.status
+                raise AssertionError(f"unknown browser operation fixture: {operation}")
+
+            outcome = asyncio.run(run_operation())
+            results.put(
+                {
+                    "operation": operation,
+                    "result": outcome,
+                    "browser_entered": browser_entered.is_set(),
+                    "lease_states": adapter.lease_states,
+                }
+            )
+        finally:
+            process_database.engine.dispose()
+    except BaseException as exc:  # multiprocessing assertions need the remote failure detail
+        results.put(
+            {
+                "operation": operation,
                 "error": type(exc).__name__,
                 "message": str(exc),
                 "traceback": traceback.format_exc(),
@@ -569,7 +693,12 @@ def _outcome_receipt(*, verified: bool, label: str) -> BrowserScheduleReceipt:
 
 
 class _VerifyDuringScheduleAdapter(FakeYouTubeAdapter):
-    """Run human verification from a second connection while submission is in flight."""
+    """Commit human verification from a second connection while submission is in flight.
+
+    The singleton browser lease now serializes full ``verify_scheduled_post`` calls
+    behind an active submission, so this test drives the post-browser verification
+    settlement path directly to exercise the concurrent database race.
+    """
 
     def __init__(self, settings: Settings, verification_receipt: BrowserScheduleReceipt) -> None:
         super().__init__()
@@ -588,8 +717,14 @@ class _VerifyDuringScheduleAdapter(FakeYouTubeAdapter):
                 self.settings,
                 verification_adapter,
             )
-            verification = await verification_publisher.verify_scheduled_post(post.proposal_id)
-            self.verification_status = verification.status
+            verified_post, lineage = verification_publisher._verification_post(post.proposal_id)
+            receipt = await verification_adapter.verify(verified_post)
+            final_status, _detail = verification_publisher._record_verification_outcome(
+                post.proposal_id,
+                receipt,
+                lineage,
+            )
+            self.verification_status = final_status
         finally:
             verification_database.engine.dispose()
         return self.schedule_receipt
@@ -1598,6 +1733,161 @@ async def test_independent_queue_workers_serialize_distinct_browser_attempts(
     assert intervals[1][0] >= intervals[0][1], intervals
     for outcome in outcomes:
         assert outcome["terminal_statuses"] == ["verified", "verified"]
+
+
+@pytest.mark.parametrize(
+    "operation",
+    [
+        "validate_session",
+        "validate_channel_access",
+        "prepare_attempt",
+        "verify_scheduled_post",
+    ],
+)
+@pytest.mark.asyncio
+async def test_independent_validation_and_verification_wait_for_browser_lease(
+    database: Database,
+    settings: Settings,
+    operation: str,
+) -> None:
+    first_id, target_proposal_id = await _scheduled_proposal_pair(database, settings)
+    enabled_settings = _authorized_settings(settings)
+    lease_owner = YouTubeBrowserPublisher(
+        database,
+        enabled_settings,
+        FakeYouTubeAdapter(),
+    )
+    queued = lease_owner.queue_attempt(first_id)
+    if operation == "verify_scheduled_post":
+        setup_adapter = FakeYouTubeAdapter()
+        setup_adapter.schedule_receipt = BrowserScheduleReceipt(
+            submitted=True,
+            verified=False,
+            detail="Fixture verification lineage submission was inconclusive.",
+        )
+        setup_publisher = YouTubeBrowserPublisher(database, enabled_settings, setup_adapter)
+        target_queued = setup_publisher.queue_attempt(target_proposal_id)
+        setup_result = await setup_publisher.process_queued_attempt(int(target_queued["id"]))
+        assert setup_result.status == "publish_unverified"
+    owner_lease = lease_owner._acquire_browser_publishing_lease(int(queued["id"]))
+
+    context = multiprocessing.get_context("spawn")
+    lease_attempted = context.Event()
+    browser_entered = context.Event()
+    results = context.Queue()
+    process = context.Process(
+        target=_browser_operation_in_independent_process,
+        args=(
+            str(settings.resolved_data_dir),
+            operation,
+            target_proposal_id,
+            lease_attempted,
+            browser_entered,
+            results,
+        ),
+        daemon=True,
+    )
+    process.start()
+    try:
+        reached_lease = await asyncio.to_thread(lease_attempted.wait, 10)
+        assert reached_lease, (
+            f"{operation} never reached the database browser lease; "
+            f"browser entered={browser_entered.is_set()}"
+        )
+        await asyncio.sleep(0.2)
+        assert not browser_entered.is_set()
+    finally:
+        owner_lease.release()
+
+    await asyncio.to_thread(process.join, 15)
+    if process.is_alive():
+        process.terminate()
+        process.join(5)
+        pytest.fail(f"independent {operation} process did not finish")
+    outcome = results.get(timeout=2)
+    assert "error" not in outcome, outcome
+    assert outcome["browser_entered"] is True
+    assert outcome["lease_states"]
+    assert all(state["present"] for state in outcome["lease_states"])
+    assert all(state["attempt_id"] is None for state in outcome["lease_states"])
+    assert all(state["owner_token_present"] for state in outcome["lease_states"])
+    assert browser_entered.is_set()
+    with database.session() as session:
+        assert session.get(PublisherBrowserLease, YouTubeBrowserPublisher.publisher_name) is None
+
+
+@pytest.mark.asyncio
+async def test_validation_failure_releases_attemptless_browser_lease(
+    database: Database,
+    settings: Settings,
+) -> None:
+    class FailingAdapter(FakeYouTubeAdapter):
+        async def validate_session(self) -> PublisherSessionStatus:
+            raise RuntimeError("fixture browser validation crashed")
+
+    publisher = YouTubeBrowserPublisher(
+        database,
+        _authorized_settings(settings),
+        FailingAdapter(),
+    )
+
+    with pytest.raises(RuntimeError, match="fixture browser validation crashed"):
+        await publisher.validate_session()
+
+    with database.session() as session:
+        assert session.get(PublisherBrowserLease, YouTubeBrowserPublisher.publisher_name) is None
+
+
+@pytest.mark.asyncio
+async def test_cancelled_lease_wait_cannot_orphan_an_acquired_browser_lease(
+    database: Database,
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(youtube_module, "PUBLISHER_BROWSER_LEASE_RETRY_SECONDS", 0.01)
+    monkeypatch.setattr(youtube_module, "PUBLISHER_BROWSER_LEASE_TTL_SECONDS", 0.4)
+    monkeypatch.setattr(youtube_module, "PUBLISHER_BROWSER_LEASE_HEARTBEAT_SECONDS", 0.05)
+    adapter = FakeYouTubeAdapter()
+    publisher = YouTubeBrowserPublisher(
+        database,
+        _authorized_settings(settings),
+        adapter,
+    )
+    owner_lease = publisher._acquire_browser_publishing_lease()
+    acquisition_started = threading.Event()
+    original_acquire = YouTubeBrowserPublisher._acquire_browser_publishing_lease
+
+    def witnessed_acquire(
+        publisher_instance: YouTubeBrowserPublisher,
+        attempt_id: int | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> BrowserPublishingLease:
+        acquisition_started.set()
+        return original_acquire(publisher_instance, attempt_id, cancel_event)
+
+    monkeypatch.setattr(
+        YouTubeBrowserPublisher,
+        "_acquire_browser_publishing_lease",
+        witnessed_acquire,
+    )
+    validation_task = asyncio.create_task(publisher.validate_session())
+    try:
+        await asyncio.to_thread(acquisition_started.wait, 2)
+        await asyncio.sleep(0.05)
+        validation_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await validation_task
+
+        owner_lease.release()
+        # A cancelled waiter may not even acquire the row. Give a broken orphaned
+        # acquisition enough time to appear and heartbeat before requiring the
+        # terminal state; otherwise the initial post-release gap would be a false pass.
+        await asyncio.sleep(0.5)
+        with database.session() as session:
+            assert session.get(PublisherBrowserLease, publisher.publisher_name) is None
+        assert adapter.validate_calls == 0
+    finally:
+        owner_lease.release()
 
 
 @pytest.mark.asyncio
@@ -4122,15 +4412,16 @@ async def test_manual_verification_evidence_cannot_settle_a_replacement_attempt(
         screenshot_paths=["manual-evidence.png"],
         detail="Manual verification evidence for the original payload.",
     )
+    original_submission.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await original_submission
     verification_publisher = YouTubeBrowserPublisher(database, authorized, adapter)
     verification_task = asyncio.create_task(
         verification_publisher.verify_scheduled_post(proposal_id)
     )
     await asyncio.wait_for(adapter.verify_started.wait(), timeout=5)
 
-    original_adapter.fail_schedule.set()
-    with pytest.raises(RuntimeError, match="original submission failed"):
-        await original_submission
+    publisher._record_failure(original_attempt_id, "original submission failed")
     if mutate_payload:
         await publisher.update_lineup(
             proposal_id,
@@ -4152,14 +4443,16 @@ async def test_manual_verification_evidence_cannot_settle_a_replacement_attempt(
     replacement_submission = asyncio.create_task(
         replacement_publisher.process_queued_attempt(replacement_attempt_id)
     )
-    await asyncio.wait_for(replacement_adapter.schedule_started.wait(), timeout=5)
-    assert verification_publisher.attempt_status(replacement_attempt_id)["status"] == "submitting"
+    await asyncio.sleep(0.1)
+    assert not replacement_adapter.schedule_started.is_set()
 
     adapter.release_verification.set()
     verification = await verification_task
+    await asyncio.wait_for(replacement_adapter.schedule_started.wait(), timeout=5)
+    assert verification_publisher.attempt_status(replacement_attempt_id)["status"] == "submitting"
 
     assert verification.verified is manual_verified
-    assert verification.status == "publishing"
+    assert verification.status == "publish_failed"
     assert "stale" in verification.detail
     assert publisher.attempt_status(original_attempt_id)["status"] == "failed_before_submission"
     replacement_status = verification_publisher.attempt_status(replacement_attempt_id)
@@ -4247,15 +4540,15 @@ async def test_manual_verification_still_settles_after_interrupted_submission_re
         screenshot_paths=["recovered-current.png"],
         detail="Manual verification evidence for the interrupted current attempt.",
     )
+    original_submission.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await original_submission
     verification_publisher = YouTubeBrowserPublisher(database, authorized, adapter)
     verification_task = asyncio.create_task(
         verification_publisher.verify_scheduled_post(proposal_id)
     )
     await asyncio.wait_for(adapter.verify_started.wait(), timeout=5)
 
-    original_submission.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await original_submission
     stale = datetime.now(UTC) - timedelta(minutes=30)
     with database.session() as session:
         attempt = session.get(PublishAttempt, original_attempt_id)
@@ -4307,15 +4600,16 @@ async def test_manual_verification_after_original_attempt_failure_is_conflicting
         screenshot_paths=["failed-attempt-evidence.png"],
         detail="Manual verification evidence contradicts the local submission failure.",
     )
+    original_submission.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await original_submission
     verification_publisher = YouTubeBrowserPublisher(database, authorized, adapter)
     verification_task = asyncio.create_task(
         verification_publisher.verify_scheduled_post(proposal_id)
     )
     await asyncio.wait_for(adapter.verify_started.wait(), timeout=5)
 
-    original_adapter.fail_schedule.set()
-    with pytest.raises(RuntimeError, match="original submission failed"):
-        await original_submission
+    publisher._record_failure(original_attempt_id, "original submission failed")
     adapter.release_verification.set()
     verification = await verification_task
 

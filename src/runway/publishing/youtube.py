@@ -12,7 +12,7 @@ import shutil
 import subprocess
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
@@ -1238,6 +1238,10 @@ class PlaywrightYouTubeAdapter:
         raise RuntimeError(f"could not locate a unique visible {label} input")
 
 
+class BrowserLeaseAcquisitionCancelled(RuntimeError):
+    """A waiting caller cancelled before it received the browser lease."""
+
+
 class BrowserPublishingLease:
     """A heartbeat-owned database lease for the singleton publisher browser."""
 
@@ -1325,20 +1329,31 @@ class YouTubeBrowserPublisher:
         self.settings = settings
         self.adapter = adapter or PlaywrightYouTubeAdapter(settings)
         self._confirm_lock = threading.Lock()
+        self._browser_lease_cleanup_tasks: set[asyncio.Task[None]] = set()
 
-    def _acquire_browser_publishing_lease(self, attempt_id: int) -> BrowserPublishingLease:
+    def _acquire_browser_publishing_lease(
+        self,
+        attempt_id: int | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> BrowserPublishingLease:
         """Wait for and take the database-owned singleton browser lease.
 
         The publisher primary key makes the database arbiter independent of process
         identity. Expired rows are removed only by the transaction that inserts their
         replacement; competing replacements conflict on that primary key, so exactly
-        one owner can believe it holds the browser at a time.
+        one owner can believe it holds the browser at a time. Mutating publish work
+        passes its attempt ID so crash recovery can recognize a live submission;
+        read-only validation and verification pass no attempt and never suppress
+        recovery of a submission owned by another process.
         """
         owner_token = secrets.token_urlsafe(48)
-        with self.database.session() as session:
-            if session.get(PublishAttempt, attempt_id) is None:
-                raise LookupError(f"publish attempt {attempt_id} not found")
+        if attempt_id is not None:
+            with self.database.session() as session:
+                if session.get(PublishAttempt, attempt_id) is None:
+                    raise LookupError(f"publish attempt {attempt_id} not found")
         while True:
+            if cancel_event is not None and cancel_event.is_set():
+                raise BrowserLeaseAcquisitionCancelled("browser lease wait was cancelled")
             try:
                 with self.database.session() as session:
                     now_epoch = time.time()
@@ -1379,11 +1394,32 @@ class YouTubeBrowserPublisher:
                     not in str(exc).lower()
                 ):
                     raise
-                time.sleep(PUBLISHER_BROWSER_LEASE_RETRY_SECONDS)
+                if cancel_event is None:
+                    time.sleep(PUBLISHER_BROWSER_LEASE_RETRY_SECONDS)
+                elif cancel_event.wait(PUBLISHER_BROWSER_LEASE_RETRY_SECONDS):
+                    raise BrowserLeaseAcquisitionCancelled(
+                        "browser lease wait was cancelled"
+                    ) from exc
             except OperationalError as exc:
                 if "locked" not in str(exc).lower():
                     raise
-                time.sleep(PUBLISHER_BROWSER_LEASE_RETRY_SECONDS)
+                if cancel_event is None:
+                    time.sleep(PUBLISHER_BROWSER_LEASE_RETRY_SECONDS)
+                elif cancel_event.wait(PUBLISHER_BROWSER_LEASE_RETRY_SECONDS):
+                    raise BrowserLeaseAcquisitionCancelled(
+                        "browser lease wait was cancelled"
+                    ) from exc
+        if cancel_event is not None and cancel_event.is_set():
+            # The row is not heartbeated yet, so even a cleanup failure is bounded
+            # by its original expiry. Delete only this exact owner token.
+            with self.database.session() as session:
+                session.execute(
+                    delete(PublisherBrowserLease).where(
+                        PublisherBrowserLease.publisher == self.publisher_name,
+                        PublisherBrowserLease.owner_token == owner_token,
+                    )
+                )
+            raise BrowserLeaseAcquisitionCancelled("browser lease wait was cancelled")
         lease = BrowserPublishingLease(
             self.database,
             publisher=self.publisher_name,
@@ -1392,6 +1428,48 @@ class YouTubeBrowserPublisher:
         )
         lease.start()
         return lease
+
+    async def _acquire_browser_lease_async(
+        self,
+        attempt_id: int | None = None,
+    ) -> BrowserPublishingLease:
+        """Acquire the synchronous database lease without orphaning it on cancellation."""
+        cancel_event = threading.Event()
+        acquire_task = asyncio.create_task(
+            asyncio.to_thread(
+                self._acquire_browser_publishing_lease,
+                attempt_id,
+                cancel_event,
+            )
+        )
+        try:
+            return await asyncio.shield(acquire_task)
+        except asyncio.CancelledError:
+            cancel_event.set()
+
+            async def release_when_acquired() -> None:
+                try:
+                    lease = await acquire_task
+                except Exception:
+                    return
+                lease.release()
+
+            cleanup = asyncio.create_task(release_when_acquired())
+            self._browser_lease_cleanup_tasks.add(cleanup)
+            cleanup.add_done_callback(self._browser_lease_cleanup_tasks.discard)
+            raise
+
+    async def _with_browser_lease(
+        self,
+        operation: Callable[[], Awaitable[T]],
+        *,
+        attempt_id: int | None = None,
+    ) -> T:
+        lease = await self._acquire_browser_lease_async(attempt_id)
+        try:
+            return await operation()
+        finally:
+            lease.release()
 
     async def validate_session(self) -> PublisherSessionStatus:
         if not self.settings.authorized_browser_ready:
@@ -1425,21 +1503,27 @@ class YouTubeBrowserPublisher:
                 f"Runway is pinned to {self.settings.channel_name}; verify the configured "
                 "channel ID or handle rather than another managed channel"
             )
-        try:
-            status = await self.adapter.validate_channel_access(self.settings.publisher_channel_url)
-        except Exception as exc:
-            self._record_connector_status(
-                PublisherSessionStatus(
-                    valid=False,
-                    publisher=self.publisher_name,
-                    detail=f"{type(exc).__name__}: {exc}",
-                ),
-                source="connector_access_check",
-                error_type=type(exc).__name__,
-            )
-            raise
-        self._record_connector_status(status, source="connector_access_check")
-        return status
+
+        async def check_access() -> PublisherSessionStatus:
+            try:
+                status = await self.adapter.validate_channel_access(
+                    self.settings.publisher_channel_url
+                )
+            except Exception as exc:
+                self._record_connector_status(
+                    PublisherSessionStatus(
+                        valid=False,
+                        publisher=self.publisher_name,
+                        detail=f"{type(exc).__name__}: {exc}",
+                    ),
+                    source="connector_access_check",
+                    error_type=type(exc).__name__,
+                )
+                raise
+            self._record_connector_status(status, source="connector_access_check")
+            return status
+
+        return await self._with_browser_lease(check_access)
 
     def _record_connector_status(
         self,
@@ -1469,7 +1553,19 @@ class YouTubeBrowserPublisher:
                 },
             )
 
-    async def _validated_adapter_session(self, *, source: str) -> PublisherSessionStatus:
+    async def _validated_adapter_session(
+        self,
+        *,
+        source: str,
+        serialize_browser: bool = True,
+    ) -> PublisherSessionStatus:
+        if serialize_browser:
+            return await self._with_browser_lease(
+                lambda: self._validated_adapter_session(
+                    source=source,
+                    serialize_browser=False,
+                )
+            )
         try:
             status = await self.adapter.validate_session()
         except Exception as exc:
@@ -1746,10 +1842,7 @@ class YouTubeBrowserPublisher:
             raise ValueError("another YouTube scheduling confirmation is already running")
         lease: BrowserPublishingLease | None = None
         try:
-            lease = await asyncio.to_thread(
-                self._acquire_browser_publishing_lease,
-                attempt_id,
-            )
+            lease = await self._acquire_browser_lease_async(attempt_id)
             post = self._consume_confirmation(
                 attempt_id,
                 confirmation_token=confirmation_token,
@@ -2416,10 +2509,7 @@ class YouTubeBrowserPublisher:
         await asyncio.to_thread(self._confirm_lock.acquire)
         lease: BrowserPublishingLease | None = None
         try:
-            lease = await asyncio.to_thread(
-                self._acquire_browser_publishing_lease,
-                attempt_id,
-            )
+            lease = await self._acquire_browser_lease_async(attempt_id)
             with self.database.session() as session:
                 attempt = session.get(PublishAttempt, attempt_id)
                 if attempt is None:
@@ -2432,7 +2522,10 @@ class YouTubeBrowserPublisher:
                 if blocked_reason is not None:
                     raise ValueError(blocked_reason)
             try:
-                session_status = await self._validated_adapter_session(source="queue_preflight")
+                session_status = await self._validated_adapter_session(
+                    source="queue_preflight",
+                    serialize_browser=False,
+                )
             except Exception as exc:
                 # A failed session check (including a Google challenge, which
                 # Runway never handles itself) happens before the composer is
@@ -2774,7 +2867,7 @@ class YouTubeBrowserPublisher:
         validate_database_id(proposal_id, name="proposal_id")
         self._require_enabled()
         post, lineage = self._verification_post(proposal_id)
-        receipt = await self.adapter.verify(post)
+        receipt = await self._with_browser_lease(lambda: self.adapter.verify(post))
         final_status, detail = self._record_verification_outcome(
             proposal_id,
             receipt,
