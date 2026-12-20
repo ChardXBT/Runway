@@ -233,9 +233,12 @@ class BrowserCaptureService:
             except KeyboardInterrupt as exc:
                 progress("Capture paused safely. Re-run the same command with --resume.")
                 raise CapturePaused("capture paused by user") from exc
-            except Exception:
+            except Exception as exc:
                 run_id = latest.run_id if latest else 0
-                self._save_diagnostics(page, run_id or 0, 0, {"url": page.url}, True)
+                try:
+                    self._save_diagnostics(page, run_id or 0, 0, {"url": page.url}, True)
+                except Exception:
+                    exc.add_note("capture diagnostics could not be saved")
                 raise
             finally:
                 context.close()

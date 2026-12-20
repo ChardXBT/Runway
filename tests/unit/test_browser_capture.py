@@ -144,3 +144,51 @@ def test_save_diagnostics_interrupted_write_preserves_existing_file_and_cleans_t
     )
     assert base.with_suffix(".html").read_text(encoding="utf-8") == old_html
     assert list(snapshots.glob("*.tmp")) == []
+
+
+def test_capture_error_is_preserved_when_saving_diagnostics_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = Settings(data_dir=tmp_path / "data")
+    service = BrowserCaptureService(cast(CaptureService, None), settings)
+    closed = False
+
+    class FailingPage:
+        url = "https://www.youtube.com/@example/posts"
+
+        def goto(self, *args: Any, **kwargs: Any) -> None:
+            raise RuntimeError("navigation failed")
+
+    class FakeContext:
+        pages = [FailingPage()]
+
+        def close(self) -> None:
+            nonlocal closed
+            closed = True
+
+    class FakePlaywrightManager:
+        def __enter__(self) -> Any:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+        @property
+        def chromium(self) -> Any:
+            return self
+
+        def launch_persistent_context(self, **kwargs: Any) -> FakeContext:
+            return FakeContext()
+
+    def fail_diagnostics(*args: Any, **kwargs: Any) -> None:
+        raise OSError("diagnostic write failed")
+
+    monkeypatch.setattr(browser_module, "sync_playwright", FakePlaywrightManager)
+    monkeypatch.setattr(service, "_save_diagnostics", fail_diagnostics)
+
+    with pytest.raises(RuntimeError, match="navigation failed") as excinfo:
+        service.run(channel_url="https://www.youtube.com/@example/posts")
+
+    assert closed
+    assert "capture diagnostics could not be saved" in getattr(excinfo.value, "__notes__", [])
