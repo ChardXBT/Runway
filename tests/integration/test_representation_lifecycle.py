@@ -612,3 +612,86 @@ def test_retry_after_duplicate_worker_ownership_expiry_reuses_exact_record(
 
     assert retry.id == first.id
     assert calls == 1
+
+
+def test_non_identity_integrity_error_is_not_swallowed_when_exact_row_exists(
+    database: Database,
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sqlalchemy.exc import IntegrityError
+
+    with database.session() as session:
+        channel_id = get_channel(session, settings.channel_handle).id
+    provider = DeterministicTextEmbeddingProvider()
+    store = RepresentationStore(database)
+    result = provider.embed_text("existing row caption", purpose="caption_semantics")
+    digest = content_hash("existing row caption")
+    store.persist(
+        channel_id=channel_id,
+        entity_type="post",
+        entity_id=4500,
+        field="caption",
+        modality="text",
+        result=result,
+        source_content_hash=digest,
+    )
+
+    def fail_not_null(*args: object, **kwargs: object) -> RepresentationRecord:
+        raise IntegrityError(
+            "INSERT INTO representation_records",
+            {},
+            Exception("NOT NULL constraint failed: representation_records.metadata_json"),
+        )
+
+    monkeypatch.setattr(RepresentationStore, "persist_in_session", staticmethod(fail_not_null))
+    with pytest.raises(IntegrityError, match="NOT NULL constraint failed"):
+        store.persist(
+            channel_id=channel_id,
+            entity_type="post",
+            entity_id=4500,
+            field="caption",
+            modality="text",
+            result=result,
+            source_content_hash=digest,
+        )
+
+    # Also verify get_or_create does not swallow a non-identity IntegrityError
+    # even when a subsequent exact lookup would find a matching row.
+    saved = store.get_exact(
+        channel_id=channel_id,
+        entity_type="post",
+        entity_id=4500,
+        field="caption",
+        purpose="caption_semantics",
+        provider=provider.name,
+        model=provider.model,
+        model_version=provider.version,
+        source_content_hash=digest,
+        configuration_hash=provider.configuration_fingerprint,
+    )
+    assert saved is not None
+    lookups = 0
+
+    def lookup_after_first(**kwargs: object) -> RepresentationRecord | None:
+        nonlocal lookups
+        lookups += 1
+        return None if lookups == 1 else saved
+
+    monkeypatch.setattr(store, "get_exact", lookup_after_first)
+    with pytest.raises(IntegrityError, match="NOT NULL constraint failed"):
+        store.get_or_create(
+            channel_id=channel_id,
+            entity_type="post",
+            entity_id=4500,
+            field="caption",
+            modality="text",
+            purpose="caption_semantics",
+            provider=provider.name,
+            model=provider.model,
+            model_version=provider.version,
+            source_content_hash=digest,
+            configuration_hash=provider.configuration_fingerprint,
+            producer=lambda: result,
+        )
+    assert lookups == 1

@@ -23,6 +23,34 @@ from runway.db.models import (
 )
 from runway.media.service import ImageFeatures, inspect_image
 
+_REPRESENTATION_IDENTITY_COLUMNS = (
+    "channel_id",
+    "entity_type",
+    "entity_id",
+    "field",
+    "purpose",
+    "provider",
+    "model",
+    "model_version",
+    "source_content_hash",
+    "configuration_hash",
+)
+
+
+def _is_representation_identity_unique_error(error: IntegrityError) -> bool:
+    detail = str(error.orig) if error.orig is not None else str(error)
+    if "uq_representation_identity" in detail:
+        return True
+    prefix = "UNIQUE constraint failed:"
+    if not detail.startswith(prefix):
+        return False
+    columns = tuple(
+        part.strip().removeprefix("representation_records.")
+        for part in detail[len(prefix) :].split(",")
+    )
+    return columns == _REPRESENTATION_IDENTITY_COLUMNS
+
+
 TOKEN_RE = re.compile(r"[\w']+", re.UNICODE)
 ProviderT = TypeVar("ProviderT")
 
@@ -882,12 +910,13 @@ class RepresentationStore:
                     source_content_hash=source_content_hash,
                     metadata=metadata,
                 )
-        except IntegrityError:
-            # Two workers can pass the exact pre-check concurrently. The unique
-            # identity constraint is the final serialization point: after it
-            # rejects the loser, the identical winner is committed and safe to
-            # adopt. If no exact row exists this was a different integrity
-            # failure and must remain an error.
+        except IntegrityError as exc:
+            # Two workers can pass the exact pre-check concurrently. Only a
+            # unique failure on the representation identity columns is safe to
+            # reconcile by adopting the committed winner; every other integrity
+            # failure must remain an error even if an exact row exists.
+            if not _is_representation_identity_unique_error(exc):
+                raise
             exact = self.get_exact(
                 channel_id=channel_id,
                 entity_type=entity_type,
@@ -1151,33 +1180,16 @@ class RepresentationStore:
         ):
             raise ValueError("representation producer returned an unexpected identity")
         self._cache_diagnostics["recomputations"] += 1
-        try:
-            return self.persist(
-                channel_id=channel_id,
-                entity_type=entity_type,
-                entity_id=entity_id,
-                field=field,
-                modality=modality,
-                result=result,
-                source_content_hash=source_content_hash,
-                metadata=metadata,
-            )
-        except IntegrityError:
-            exact = self.get_exact(
-                channel_id=channel_id,
-                entity_type=entity_type,
-                entity_id=entity_id,
-                field=field,
-                purpose=purpose,
-                provider=provider,
-                model=model,
-                model_version=model_version,
-                source_content_hash=source_content_hash,
-                configuration_hash=configuration_hash,
-            )
-            if exact is not None:
-                return exact
-            raise
+        return self.persist(
+            channel_id=channel_id,
+            entity_type=entity_type,
+            entity_id=entity_id,
+            field=field,
+            modality=modality,
+            result=result,
+            source_content_hash=source_content_hash,
+            metadata=metadata,
+        )
 
     def records_for_set(self, representation_set_id: int) -> list[RepresentationRecord]:
         with self.database.session() as session:
