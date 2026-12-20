@@ -1592,9 +1592,7 @@ class YouTubeBrowserPublisher:
         *,
         attempt_id: int | None = None,
     ) -> T:
-        lease_holder = _BrowserLeaseHolder(
-            await self._acquire_browser_lease_async(attempt_id)
-        )
+        lease_holder = _BrowserLeaseHolder(await self._acquire_browser_lease_async(attempt_id))
 
         def settle_detached(_result: T | None, _error: BaseException | None) -> None:
             pass
@@ -2040,9 +2038,7 @@ class YouTubeBrowserPublisher:
             raise ValueError("another YouTube scheduling confirmation is already running")
         lease_holder: _BrowserLeaseHolder | None = None
         try:
-            lease_holder = _BrowserLeaseHolder(
-                await self._acquire_browser_lease_async(attempt_id)
-            )
+            lease_holder = _BrowserLeaseHolder(await self._acquire_browser_lease_async(attempt_id))
             post = self._consume_confirmation(
                 attempt_id,
                 confirmation_token=confirmation_token,
@@ -2722,9 +2718,7 @@ class YouTubeBrowserPublisher:
         await self._acquire_confirm_lock()
         lease_holder: _BrowserLeaseHolder | None = None
         try:
-            lease_holder = _BrowserLeaseHolder(
-                await self._acquire_browser_lease_async(attempt_id)
-            )
+            lease_holder = _BrowserLeaseHolder(await self._acquire_browser_lease_async(attempt_id))
             with self.database.session() as session:
                 attempt = session.get(PublishAttempt, attempt_id)
                 if attempt is None:
