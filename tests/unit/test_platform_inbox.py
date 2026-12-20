@@ -10,7 +10,7 @@ from runway.db.base import Database
 from runway.db.models import CommentRecord, ConnectedAccount, PlatformAction, utcnow
 from runway.platforms.base import ProviderError, TokenSet, provider_request
 from runway.platforms.capabilities import YOUTUBE_ENGAGE_SCOPE, Platform
-from runway.platforms.inbox import InboxService
+from runway.platforms.inbox import InboxReplyConflict, InboxService
 from runway.platforms.mock import MockPlatformProvider
 from runway.platforms.registry import ProviderRegistry
 
@@ -363,3 +363,152 @@ def test_out_of_order_unverified_completion_preserves_sync_verified_owner_reply(
         assert comment is not None
         assert comment.has_owner_reply is True
         assert comment.status != "needs_verification"
+
+
+def test_unverified_reply_blocks_second_send(database: Database) -> None:
+    calls = 0
+
+    class UnverifiedOnce(MockPlatformProvider):
+        def reply_to_comment(self, token, *, comment_external_id, text):
+            nonlocal calls
+            calls += 1
+            from runway.platforms.base import ReplyResult
+
+            return ReplyResult(
+                external_id="reply99",
+                verified=False,
+                detail="reply posted but not yet visible",
+            )
+
+    service, comment_id = _reply_service(database, UnverifiedOnce)
+    first = service.reply(comment_id, "first")
+    assert first["state"] == "uncertain"
+
+    with pytest.raises(InboxReplyConflict, match="could not be verified"):
+        service.reply(comment_id, "second")
+
+    assert calls == 1
+
+
+def test_timeout_after_send_blocks_second_send(database: Database) -> None:
+    calls = 0
+
+    class TimedOutOnce(MockPlatformProvider):
+        def reply_to_comment(self, token, *, comment_external_id, text):
+            nonlocal calls
+            calls += 1
+            request = httpx.Request("POST", "https://www.googleapis.com/youtube/v3/comments")
+            raise httpx.ReadTimeout("read timed out", request=request)
+
+    service, comment_id = _reply_service(database, TimedOutOnce)
+    with pytest.raises(ProviderError):
+        service.reply(comment_id, "first")
+
+    with pytest.raises(InboxReplyConflict, match="could not be verified"):
+        service.reply(comment_id, "second")
+
+    assert calls == 1
+
+
+def test_concurrent_reply_while_in_flight_is_blocked(database: Database) -> None:
+    import threading
+
+    calls = 0
+    entered = threading.Event()
+    release = threading.Event()
+
+    class BlockingReply(MockPlatformProvider):
+        def reply_to_comment(self, token, *, comment_external_id, text):
+            nonlocal calls
+            calls += 1
+            entered.set()
+            assert release.wait(timeout=5)
+            from runway.platforms.base import ReplyResult
+
+            return ReplyResult(external_id="reply1", verified=True, detail="ok")
+
+    service, comment_id = _reply_service(database, BlockingReply)
+    outcomes: list[object] = []
+
+    def run_first() -> None:
+        outcomes.append(service.reply(comment_id, "first"))
+
+    thread = threading.Thread(target=run_first)
+    thread.start()
+    assert entered.wait(timeout=2)
+    try:
+        with pytest.raises(InboxReplyConflict, match="already in progress"):
+            service.reply(comment_id, "second")
+    finally:
+        release.set()
+        thread.join(timeout=5)
+
+    assert calls == 1
+    assert len(outcomes) == 1
+
+
+def test_definitive_rejection_allows_retry(database: Database) -> None:
+    calls = 0
+
+    class RejectThenAccept(MockPlatformProvider):
+        def reply_to_comment(self, token, *, comment_external_id, text):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise ProviderError("YouTube rejected the reply", status=400)
+            from runway.platforms.base import ReplyResult
+
+            return ReplyResult(external_id="reply2", verified=True, detail="ok")
+
+    service, comment_id = _reply_service(database, RejectThenAccept)
+    with pytest.raises(ProviderError, match="rejected"):
+        service.reply(comment_id, "bad")
+
+    retried = service.reply(comment_id, "good")
+    assert retried["state"] == "completed"
+    assert retried["verified"] is True
+    assert calls == 2
+
+
+def test_reply_endpoint_returns_409_when_unresolved_action_exists(database: Database) -> None:
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from runway.api.platform_routes import build_platform_router
+
+    settings = database.settings.model_copy(
+        update={"inbox_replies_enabled": True, "youtube_engage_scopes": True}
+    )
+    with database.session() as session:
+        account = ConnectedAccount(
+            platform="youtube",
+            external_account_id="UCx",
+            status="connected",
+            granted_scopes_json=json.dumps([YOUTUBE_ENGAGE_SCOPE]),
+            token_ref="fake-token-ref",
+        )
+        session.add(account)
+        session.flush()
+        account_id = account.id
+    comment_id = _comment(database, account_id, "c-conflict", status="needs_verification")
+    with database.session() as session:
+        session.add(
+            PlatformAction(
+                account_id=account_id,
+                action_type="comment_reply",
+                target_type="comment",
+                target_id=comment_id,
+                state="uncertain",
+                request_json=json.dumps({"text": "first"}),
+            )
+        )
+
+    app = FastAPI()
+    app.include_router(build_platform_router(database, settings))
+    client = TestClient(app)
+    response = client.post(
+        f"/api/inbox/{comment_id}/reply",
+        json={"text": "second", "confirmed": True},
+    )
+    assert response.status_code == 409
+    assert "could not be verified" in response.json()["detail"]

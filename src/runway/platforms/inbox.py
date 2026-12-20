@@ -40,6 +40,7 @@ logger = logging.getLogger(__name__)
 CommentStatus = Literal["new", "read", "answered", "escalated", "ignored", "needs_verification"]
 COMMENT_STATUSES = ("new", "read", "answered", "escalated", "ignored", "needs_verification")
 UNANSWERED_STATUSES = ("new", "read", "escalated", "needs_verification")
+UNRESOLVED_REPLY_ACTION_STATES = ("proposed", "attempted", "uncertain")
 
 
 def unanswered_clause() -> ColumnElement[bool]:
@@ -51,6 +52,12 @@ def unanswered_clause() -> ColumnElement[bool]:
 
 
 class InboxReplyForbidden(Exception):
+    def __init__(self, detail: str) -> None:
+        super().__init__(detail)
+        self.detail = detail
+
+
+class InboxReplyConflict(Exception):
     def __init__(self, detail: str) -> None:
         super().__init__(detail)
         self.detail = detail
@@ -287,7 +294,9 @@ class InboxService:
         if self.registry is None:
             raise InboxReplyForbidden("reply service is unavailable")
         registry = self.registry
-        with self.database.session() as session:
+        # Acquire SQLite's write lock up front so concurrent callers cannot both
+        # pass the unresolved-action check and send duplicate public replies.
+        with self.database.immediate_session() as session:
             comment = session.get(CommentRecord, comment_id)
             if comment is None:
                 raise LookupError("comment not found")
@@ -308,6 +317,23 @@ class InboxService:
             )
             if not capability["ready"]:
                 raise InboxReplyForbidden(str(capability["detail"]))
+            existing = session.scalar(
+                select(PlatformAction)
+                .where(
+                    PlatformAction.action_type == "comment_reply",
+                    PlatformAction.target_type == "comment",
+                    PlatformAction.target_id == comment.id,
+                    PlatformAction.state.in_(UNRESOLVED_REPLY_ACTION_STATES),
+                )
+                .order_by(PlatformAction.id.desc())
+            )
+            if existing is not None:
+                if existing.state == "uncertain":
+                    raise InboxReplyConflict(
+                        "A previous reply could not be verified. Check the comment on the "
+                        "platform before sending another reply."
+                    )
+                raise InboxReplyConflict("A reply to this comment is already in progress.")
             action = PlatformAction(
                 account_id=account.id,
                 action_type="comment_reply",
