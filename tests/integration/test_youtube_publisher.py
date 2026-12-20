@@ -693,7 +693,12 @@ def _outcome_receipt(*, verified: bool, label: str) -> BrowserScheduleReceipt:
 
 
 class _VerifyDuringScheduleAdapter(FakeYouTubeAdapter):
-    """Run human verification from a second connection while submission is in flight."""
+    """Commit human verification from a second connection while submission is in flight.
+
+    The singleton browser lease now serializes full ``verify_scheduled_post`` calls
+    behind an active submission, so this test drives the post-browser verification
+    settlement path directly to exercise the concurrent database race.
+    """
 
     def __init__(self, settings: Settings, verification_receipt: BrowserScheduleReceipt) -> None:
         super().__init__()
@@ -712,8 +717,14 @@ class _VerifyDuringScheduleAdapter(FakeYouTubeAdapter):
                 self.settings,
                 verification_adapter,
             )
-            verification = await verification_publisher.verify_scheduled_post(post.proposal_id)
-            self.verification_status = verification.status
+            verified_post, lineage = verification_publisher._verification_post(post.proposal_id)
+            receipt = await verification_adapter.verify(verified_post)
+            final_status, _detail = verification_publisher._record_verification_outcome(
+                post.proposal_id,
+                receipt,
+                lineage,
+            )
+            self.verification_status = final_status
         finally:
             verification_database.engine.dispose()
         return self.schedule_receipt
