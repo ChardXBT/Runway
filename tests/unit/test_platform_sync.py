@@ -112,6 +112,48 @@ def test_second_run_is_idempotent_and_preserves_status(sync_env) -> None:
     assert runs == 3
 
 
+@pytest.mark.parametrize("corrupt_metadata", ["not-json{", "[]"])
+def test_sync_replaces_corrupt_account_metadata(sync_env, corrupt_metadata: str) -> None:
+    _settings, database, _registry, service = sync_env
+    account = _account(database, "youtube")
+    with database.session() as session:
+        record = session.get(ConnectedAccount, account.id)
+        assert record is not None
+        record.metadata_json = corrupt_metadata
+
+    run = service.run(account.id)
+
+    assert run.status == "completed"
+    with database.session() as session:
+        record = session.get(ConnectedAccount, account.id)
+        assert record is not None
+        metadata = json.loads(record.metadata_json or "{}")
+        assert isinstance(metadata, dict)
+        assert "raw" in metadata
+        assert "access_token" not in record.metadata_json
+        assert "refresh_token" not in record.metadata_json
+
+
+def test_sync_preserves_valid_existing_account_metadata(sync_env) -> None:
+    _settings, database, _registry, service = sync_env
+    account = _account(database, "youtube")
+    with database.session() as session:
+        record = session.get(ConnectedAccount, account.id)
+        assert record is not None
+        record.metadata_json = json.dumps({"keep": {"nested": True}, "scopes_source": "granted"})
+
+    run = service.run(account.id)
+
+    assert run.status == "completed"
+    with database.session() as session:
+        record = session.get(ConnectedAccount, account.id)
+        assert record is not None
+        metadata = json.loads(record.metadata_json or "{}")
+        assert metadata["keep"] == {"nested": True}
+        assert metadata["scopes_source"] == "granted"
+        assert "raw" in metadata
+
+
 def test_cursor_persisted_and_max_items_bound(tmp_path: Path) -> None:
     settings = Settings(
         data_dir=tmp_path / "data",
