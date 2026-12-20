@@ -169,6 +169,8 @@ PUBLISHER_BROWSER_LEASE_TTL_SECONDS = 120.0
 PUBLISHER_BROWSER_LEASE_HEARTBEAT_SECONDS = 5.0
 PUBLISHER_BROWSER_LEASE_RETRY_SECONDS = 0.1
 PUBLISHER_BROWSER_LEASE_CLOCK_TOLERANCE_SECONDS = 1.0
+
+
 def _browser_lease_expiry_upper_bound(heartbeat_at_epoch: float) -> float:
     return (
         heartbeat_at_epoch
@@ -198,6 +200,8 @@ def _live_browser_lease_expiry(
     )
     expiry = float(value)
     return now_epoch < expiry <= _browser_lease_expiry_upper_bound(aware_heartbeat.timestamp())
+
+
 VERIFIABLE_ATTEMPT_STATUSES = frozenset(
     {
         PublishAttemptStatus.SUBMITTING,
@@ -1267,6 +1271,8 @@ class PlaywrightYouTubeAdapter:
 
 class BrowserLeaseAcquisitionCancelled(RuntimeError):
     """A waiting caller cancelled before it received the browser lease."""
+
+
 class BrowserPublishingLease:
     """A heartbeat-owned database lease for the singleton publisher browser."""
 
