@@ -12,6 +12,7 @@ from runway.db.job_leases import (
     finish_owned_run,
     lease_claim_fields,
     new_owner_token,
+    owned_run_fence,
     renew_run_lease,
     run_lease_expired,
 )
@@ -339,3 +340,41 @@ def test_renewal_and_terminal_writes_refuse_a_stale_claim_after_completion(
     with database.session() as session:
         status = session.scalar(select(SearchRun.status).where(SearchRun.id == run_id))
         assert status == "failed"
+
+
+def test_owned_run_fence_writes_only_while_worker_owns_running_job(
+    database: Database, settings: Settings
+) -> None:
+    owner = new_owner_token()
+    started = datetime.now(UTC)
+    fields = lease_claim_fields(owner, now=started)
+    run_id = _add_search_run(
+        database,
+        settings,
+        owner_token=owner,
+        started_at=started,
+        heartbeat_at=fields["heartbeat_at"],
+        lease_expires_at=fields["lease_expires_at"],
+        lease_version=fields["lease_version"],
+    )
+
+    with database.session() as session:
+        assert owned_run_fence(session, SearchRun, run_id, owner)
+    with database.session() as session:
+        run = session.get(SearchRun, run_id)
+        assert run is not None
+        assert run.lease_version == 1
+        assert run.status == "running"
+
+    with database.session() as session:
+        assert complete_stale_run(
+            session,
+            SearchRun,
+            run_id,
+            owner_token=owner,
+            lease_version=1,
+            values={"status": "failed", "completed_at": datetime.now(UTC)},
+        )
+    with database.session() as session:
+        assert not owned_run_fence(session, SearchRun, run_id, owner)
+        assert not owned_run_fence(session, SearchRun, run_id, new_owner_token())

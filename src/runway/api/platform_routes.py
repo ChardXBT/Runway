@@ -23,6 +23,7 @@ from runway.db.models import (
     SyncRun,
     utcnow,
 )
+from runway.platforms.account_metadata import metadata_dict
 from runway.platforms.base import (
     ProviderError,
     TokenSet,
@@ -37,7 +38,7 @@ from runway.platforms.capabilities import (
 )
 from runway.platforms.content import ContentService
 from runway.platforms.drafts import DraftService, DuplicateDraftTarget
-from runway.platforms.inbox import InboxReplyForbidden, InboxService
+from runway.platforms.inbox import InboxReplyConflict, InboxReplyForbidden, InboxService
 from runway.platforms.instagram import InstagramProvider
 from runway.platforms.oauth import OAuthStateError, OAuthStateService
 from runway.platforms.overview import OverviewService, account_freshness, metric_window_start
@@ -73,13 +74,7 @@ _PROVIDER_REVOCATION_OUTCOMES = frozenset({"revoked", "unsupported", "failed", "
 
 
 def _metadata_dict(raw: str | None) -> dict[str, object]:
-    try:
-        value = json.loads(raw or "{}")
-    except (TypeError, json.JSONDecodeError):
-        return {}
-    if not isinstance(value, dict):
-        return {}
-    return {str(key): item for key, item in value.items()}
+    return metadata_dict(raw)
 
 
 def _recorded_disconnect_outcome(metadata: dict[str, object]) -> tuple[str, bool] | None:
@@ -126,7 +121,7 @@ class GroupAssignRequest(BaseModel):
 
 
 class InboxStatusRequest(BaseModel):
-    status: Literal["new", "read", "answered", "escalated", "ignored"]
+    status: Literal["new", "read", "answered", "escalated", "ignored", "needs_verification"]
 
 
 class DraftTextRequest(BaseModel):
@@ -986,6 +981,8 @@ def build_platform_router(database: Database, settings: Settings) -> APIRouter:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except InboxReplyForbidden as exc:
             raise HTTPException(status_code=403, detail=exc.detail) from exc
+        except InboxReplyConflict as exc:
+            raise HTTPException(status_code=409, detail=exc.detail) from exc
         except ProviderError as exc:
             raise HTTPException(status_code=502, detail=exc.detail) from exc
 

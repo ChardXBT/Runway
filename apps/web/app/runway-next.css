@@ -4115,6 +4115,7 @@ label > span,
 .status.status-published,
 .status.status-completed { color: var(--success-deep); background: var(--success-soft); }
 .status.status-escalated,
+.status.status-needs_verification,
 .status.status-partially_published,
 .status.status-partial,
 .status.status-running,
