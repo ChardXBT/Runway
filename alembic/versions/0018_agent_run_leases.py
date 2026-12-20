@@ -1,7 +1,7 @@
 """Add ownership leases for intelligence agent run recovery.
 
-Revision ID: 0013_agent_run_leases
-Revises: 0012_creator_platforms
+Revision ID: 0018_agent_run_leases
+Revises: 0017_publisher_browser_lease
 """
 
 from __future__ import annotations
@@ -10,8 +10,8 @@ import sqlalchemy as sa
 
 from alembic import op
 
-revision = "0013_agent_run_leases"
-down_revision = "0012_creator_platforms"
+revision = "0018_agent_run_leases"
+down_revision = "0017_publisher_browser_lease"
 branch_labels = None
 depends_on = None
 

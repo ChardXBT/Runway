@@ -8,6 +8,7 @@ from pydantic import BaseModel, Field
 from runway.captions.service import CaptionService
 from runway.config import Settings
 from runway.db.base import Database
+from runway.db.identifiers import DatabaseId
 from runway.discovery.service import DiscoveryService
 
 
@@ -42,25 +43,25 @@ def build_discovery_router(database: Database, settings: Settings) -> APIRouter:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @router.get("/search-runs/{run_id}")
-    def search_status(run_id: int) -> dict[str, object]:
+    def search_status(run_id: DatabaseId) -> dict[str, object]:
         try:
             return DiscoveryService(database, settings).run_status(run_id)
         except LookupError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @router.get("/search-runs/{run_id}/results")
-    def search_results(run_id: int) -> list[dict[str, object]]:
+    def search_results(run_id: DatabaseId) -> list[dict[str, object]]:
         return DiscoveryService(database, settings).list_candidates(run_id=run_id)
 
     @router.get("/candidates/{candidate_id}")
-    def candidate_detail(candidate_id: int) -> dict[str, object]:
+    def candidate_detail(candidate_id: DatabaseId) -> dict[str, object]:
         try:
             return DiscoveryService(database, settings).detail(candidate_id)
         except LookupError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @router.post("/candidates/{candidate_id}/captions")
-    def candidate_captions(candidate_id: int) -> dict[str, object]:
+    def candidate_captions(candidate_id: DatabaseId) -> dict[str, object]:
         try:
             return asyncio.run(
                 CaptionService(database, settings).generate(candidate_id)
@@ -71,7 +72,9 @@ def build_discovery_router(database: Database, settings: Settings) -> APIRouter:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @router.post("/candidates/{candidate_id}/reject")
-    def reject_candidate(candidate_id: int, payload: CandidateRejectRequest) -> dict[str, object]:
+    def reject_candidate(
+        candidate_id: DatabaseId, payload: CandidateRejectRequest
+    ) -> dict[str, object]:
         try:
             return DiscoveryService(database, settings).reject_candidate(
                 candidate_id, payload.reason
@@ -80,7 +83,7 @@ def build_discovery_router(database: Database, settings: Settings) -> APIRouter:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @router.post("/candidates/{candidate_id}/block-domain")
-    def block_domain(candidate_id: int) -> dict[str, object]:
+    def block_domain(candidate_id: DatabaseId) -> dict[str, object]:
         try:
             return DiscoveryService(database, settings).block_domain(candidate_id)
         except LookupError as exc:

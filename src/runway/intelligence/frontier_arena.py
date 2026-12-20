@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session
 
 from runway.config import Settings
 from runway.db.base import Database
+from runway.db.identifiers import SQLITE_INT64_MAX
 from runway.db.models import (
     BlindStudy,
     BlindStudyCase,
@@ -27,6 +28,7 @@ from runway.db.models import (
     utcnow,
 )
 from runway.db.repositories import get_channel
+from runway.intelligence.atomic_export import write_text_atomically
 from runway.intelligence.embeddings import configuration_hash
 
 ArenaArm = Literal["raw_frontier", "runway_frontier", "runway_weaker"]
@@ -36,7 +38,7 @@ class ArenaArmOutput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     caption: str = Field(min_length=1, max_length=280)
-    caption_candidate_id: int | None = Field(default=None, ge=1)
+    caption_candidate_id: int | None = Field(default=None, ge=1, le=SQLITE_INT64_MAX)
     provider: str = Field(min_length=1, max_length=100)
     model: str = Field(min_length=1, max_length=200)
     prompt_version: str = Field(min_length=1, max_length=80)
@@ -49,8 +51,8 @@ class ArenaCasePlan(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     case_key: str = Field(min_length=1, max_length=128)
-    media_asset_id: int = Field(ge=1)
-    candidate_image_id: int | None = Field(default=None, ge=1)
+    media_asset_id: int = Field(ge=1, le=SQLITE_INT64_MAX)
+    candidate_image_id: int | None = Field(default=None, ge=1, le=SQLITE_INT64_MAX)
     split: Literal["development", "tuning", "locked_holdout"] = "development"
     group_key: str = Field(min_length=1, max_length=128)
     raw_frontier: ArenaArmOutput
@@ -340,8 +342,11 @@ class FrontierArenaService:
         for forbidden in ("raw_frontier", "runway_frontier", "runway_weaker", "hidden_label"):
             if forbidden in encoded:
                 raise RuntimeError("arena export would reveal hidden model provenance")
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        destination.write_text(encoded, encoding="utf-8")
+        write_text_atomically(
+            destination,
+            encoded,
+            temporary_prefix="frontier-arena-",
+        )
         with self.database.session() as session:
             persisted = self._study(session, study_id)
             persisted.status = "in_review"

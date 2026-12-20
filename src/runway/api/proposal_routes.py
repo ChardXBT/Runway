@@ -7,9 +7,11 @@ from typing import Any, Literal, cast
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field, model_validator
 
+from runway.api.pagination import SQLiteNonNegativeInt64Query
 from runway.audit.service import AuditService
 from runway.config import Settings
 from runway.db.base import Database
+from runway.db.identifiers import DatabaseId
 from runway.discovery.service import DiscoveryService
 from runway.domain.enums import PublishAttemptStatus
 from runway.editorial.service import EditorialService
@@ -65,7 +67,7 @@ class ConnectorAccessRequest(BaseModel):
 
 
 class ReplacementRequest(BaseModel):
-    candidate_id: int | None = None
+    candidate_id: DatabaseId | None = None
 
 
 class RescheduleRequest(BaseModel):
@@ -101,7 +103,7 @@ class LineupRemoveRequest(BaseModel):
 class LineupPushRequest(BaseModel):
     confirmed: Literal[True]
     mode: Literal["assisted", "authorized_browser"]
-    proposal_ids: list[int] | None = Field(default=None, max_length=5000)
+    proposal_ids: list[DatabaseId] | None = Field(default=None, max_length=5000)
 
 
 class MetadataCorrectionRequest(BaseModel):
@@ -145,7 +147,7 @@ def build_proposal_router(database: Database, settings: Settings) -> APIRouter:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @router.get("/generation-runs/{run_id}")
-    def generation_status(run_id: int) -> dict[str, object]:
+    def generation_status(run_id: DatabaseId) -> dict[str, object]:
         try:
             return proposals.generation_status(run_id)
         except LookupError as exc:
@@ -160,7 +162,7 @@ def build_proposal_router(database: Database, settings: Settings) -> APIRouter:
         return proposals.list_proposals(status=status, limit=limit, order=order)
 
     @router.get("/proposals/{proposal_id}")
-    def proposal_detail(proposal_id: int) -> dict[str, object]:
+    def proposal_detail(proposal_id: DatabaseId) -> dict[str, object]:
         try:
             return proposals.detail(proposal_id)
         except LookupError as exc:
@@ -168,7 +170,7 @@ def build_proposal_router(database: Database, settings: Settings) -> APIRouter:
 
     @router.get("/editorial/next")
     def editorial_next(
-        proposal_id: int | None = Query(default=None, ge=1),
+        proposal_id: DatabaseId | None = Query(default=None),
     ) -> dict[str, object]:
         return {
             "next_proposal": proposals.next_for_review(proposal_id=proposal_id),
@@ -199,7 +201,7 @@ def build_proposal_router(database: Database, settings: Settings) -> APIRouter:
 
     @router.post("/editorial/proposals/{proposal_id}/approve")
     def editorial_approve(
-        proposal_id: int,
+        proposal_id: DatabaseId,
         payload: EditorialApproveRequest,
     ) -> dict[str, object]:
         try:
@@ -216,7 +218,7 @@ def build_proposal_router(database: Database, settings: Settings) -> APIRouter:
 
     @router.post("/editorial/proposals/{proposal_id}/reject")
     def editorial_reject(
-        proposal_id: int,
+        proposal_id: DatabaseId,
         payload: EditorialRejectRequest,
     ) -> dict[str, object]:
         try:
@@ -237,7 +239,7 @@ def build_proposal_router(database: Database, settings: Settings) -> APIRouter:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @router.post("/editorial/proposals/{proposal_id}/skip-image")
-    def editorial_skip_image(proposal_id: int) -> dict[str, object]:
+    def editorial_skip_image(proposal_id: DatabaseId) -> dict[str, object]:
         try:
             rejected = proposals.reject(
                 proposal_id,
@@ -256,7 +258,7 @@ def build_proposal_router(database: Database, settings: Settings) -> APIRouter:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @router.patch("/proposals/{proposal_id}")
-    def edit_caption(proposal_id: int, payload: CaptionEditRequest) -> dict[str, object]:
+    def edit_caption(proposal_id: DatabaseId, payload: CaptionEditRequest) -> dict[str, object]:
         try:
             return proposals.edit_caption(
                 proposal_id,
@@ -271,7 +273,9 @@ def build_proposal_router(database: Database, settings: Settings) -> APIRouter:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @router.post("/proposals/{proposal_id}/select-alternative")
-    def select_alternative(proposal_id: int, payload: AlternativeRequest) -> dict[str, object]:
+    def select_alternative(
+        proposal_id: DatabaseId, payload: AlternativeRequest
+    ) -> dict[str, object]:
         try:
             return proposals.select_alternative(proposal_id, payload.index)
         except LookupError as exc:
@@ -280,14 +284,14 @@ def build_proposal_router(database: Database, settings: Settings) -> APIRouter:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @router.post("/proposals/{proposal_id}/approve")
-    def approve(proposal_id: int) -> dict[str, object]:
+    def approve(proposal_id: DatabaseId) -> dict[str, object]:
         try:
             return proposals.approve(proposal_id)
         except (LookupError, ValueError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @router.post("/proposals/{proposal_id}/reject")
-    def reject(proposal_id: int, payload: RejectionRequest) -> dict[str, object]:
+    def reject(proposal_id: DatabaseId, payload: RejectionRequest) -> dict[str, object]:
         try:
             return proposals.reject(
                 proposal_id,
@@ -299,7 +303,7 @@ def build_proposal_router(database: Database, settings: Settings) -> APIRouter:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @router.post("/proposals/{proposal_id}/regenerate")
-    def regenerate(proposal_id: int) -> dict[str, object]:
+    def regenerate(proposal_id: DatabaseId) -> dict[str, object]:
         try:
             return asyncio.run(proposals.regenerate_captions(proposal_id))
         except (LookupError, ValueError) as exc:
@@ -307,7 +311,7 @@ def build_proposal_router(database: Database, settings: Settings) -> APIRouter:
 
     @router.post("/proposals/{proposal_id}/feedback")
     def record_feedback(
-        proposal_id: int,
+        proposal_id: DatabaseId,
         payload: CaptionFeedbackRequest,
     ) -> dict[str, object]:
         try:
@@ -325,7 +329,7 @@ def build_proposal_router(database: Database, settings: Settings) -> APIRouter:
 
     @router.post("/proposals/{proposal_id}/rights-review")
     def review_rights(
-        proposal_id: int,
+        proposal_id: DatabaseId,
         payload: RightsReviewRequest,
     ) -> dict[str, object]:
         try:
@@ -334,28 +338,30 @@ def build_proposal_router(database: Database, settings: Settings) -> APIRouter:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @router.post("/proposals/{proposal_id}/replace")
-    def replace(proposal_id: int, payload: ReplacementRequest) -> dict[str, object]:
+    def replace(proposal_id: DatabaseId, payload: ReplacementRequest) -> dict[str, object]:
         try:
             return asyncio.run(proposals.replace_image(proposal_id, payload.candidate_id))
         except (LookupError, ValueError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @router.post("/proposals/{proposal_id}/reschedule")
-    def reschedule(proposal_id: int, payload: RescheduleRequest) -> dict[str, object]:
+    def reschedule(proposal_id: DatabaseId, payload: RescheduleRequest) -> dict[str, object]:
         try:
             return proposals.reschedule(proposal_id, payload.new_date)
         except (LookupError, ValueError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @router.post("/proposals/{proposal_id}/metadata")
-    def correct_metadata(proposal_id: int, payload: MetadataCorrectionRequest) -> dict[str, object]:
+    def correct_metadata(
+        proposal_id: DatabaseId, payload: MetadataCorrectionRequest
+    ) -> dict[str, object]:
         try:
             return proposals.correct_candidate_metadata(proposal_id, payload.fields)
         except (LookupError, ValueError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @router.post("/proposals/{proposal_id}/block-image")
-    def block_image(proposal_id: int) -> dict[str, object]:
+    def block_image(proposal_id: DatabaseId) -> dict[str, object]:
         try:
             detail = proposals.detail(proposal_id)
             if detail["status"] not in {"needs_review", "approved", "rejected"}:
@@ -368,7 +374,7 @@ def build_proposal_router(database: Database, settings: Settings) -> APIRouter:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @router.post("/proposals/{proposal_id}/block-domain")
-    def block_domain(proposal_id: int) -> dict[str, object]:
+    def block_domain(proposal_id: DatabaseId) -> dict[str, object]:
         try:
             detail = proposals.detail(proposal_id)
             if detail["status"] not in {"needs_review", "approved", "rejected"}:
@@ -381,7 +387,7 @@ def build_proposal_router(database: Database, settings: Settings) -> APIRouter:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @router.post("/proposals/{proposal_id}/internal-schedule")
-    def internal_schedule(proposal_id: int) -> dict[str, object]:
+    def internal_schedule(proposal_id: DatabaseId) -> dict[str, object]:
         try:
             asyncio.run(InternalPublisher(database, settings).schedule_post(proposal_id))
             return proposals.detail(proposal_id)
@@ -425,7 +431,7 @@ def build_proposal_router(database: Database, settings: Settings) -> APIRouter:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @router.post("/proposals/{proposal_id}/youtube/prepare")
-    def prepare_youtube_schedule(proposal_id: int) -> dict[str, object]:
+    def prepare_youtube_schedule(proposal_id: DatabaseId) -> dict[str, object]:
         try:
             return asyncio.run(youtube_publisher.prepare_attempt(proposal_id)).model_dump(
                 mode="json"
@@ -436,7 +442,7 @@ def build_proposal_router(database: Database, settings: Settings) -> APIRouter:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
 
     @router.get("/publisher/attempts/{attempt_id}")
-    def publish_attempt(attempt_id: int) -> dict[str, object]:
+    def publish_attempt(attempt_id: DatabaseId) -> dict[str, object]:
         try:
             return youtube_publisher.attempt_status(attempt_id)
         except LookupError as exc:
@@ -444,7 +450,7 @@ def build_proposal_router(database: Database, settings: Settings) -> APIRouter:
 
     @router.post("/publisher/attempts/{attempt_id}/confirm")
     def confirm_youtube_schedule(
-        attempt_id: int,
+        attempt_id: DatabaseId,
         payload: PublishConfirmationRequest,
     ) -> dict[str, object]:
         try:
@@ -465,7 +471,7 @@ def build_proposal_router(database: Database, settings: Settings) -> APIRouter:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
 
     @router.post("/proposals/{proposal_id}/youtube/verify")
-    def verify_youtube_schedule(proposal_id: int) -> dict[str, object]:
+    def verify_youtube_schedule(proposal_id: DatabaseId) -> dict[str, object]:
         try:
             result = asyncio.run(youtube_publisher.verify_scheduled_post(proposal_id))
             return {
@@ -567,7 +573,7 @@ def build_proposal_router(database: Database, settings: Settings) -> APIRouter:
 
     @router.patch("/lineup/{proposal_id}")
     def update_lineup(
-        proposal_id: int,
+        proposal_id: DatabaseId,
         payload: LineupUpdateRequest,
     ) -> dict[str, object]:
         try:
@@ -595,7 +601,7 @@ def build_proposal_router(database: Database, settings: Settings) -> APIRouter:
 
     @router.post("/lineup/{proposal_id}/remove")
     def remove_from_lineup(
-        proposal_id: int,
+        proposal_id: DatabaseId,
         _payload: LineupRemoveRequest,
     ) -> dict[str, object]:
         try:
@@ -613,7 +619,7 @@ def build_proposal_router(database: Database, settings: Settings) -> APIRouter:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
 
     @router.post("/lineup/{proposal_id}/retry")
-    def retry_lineup_publish(proposal_id: int) -> dict[str, object]:
+    def retry_lineup_publish(proposal_id: DatabaseId) -> dict[str, object]:
         try:
             proposal = proposals.detail(proposal_id)
             latest_attempt = youtube_publisher.latest_attempt(proposal_id)
@@ -647,7 +653,7 @@ def build_proposal_router(database: Database, settings: Settings) -> APIRouter:
             "all", "decisions", "publishing", "intelligence", "data", "settings", "other"
         ] = "all",
         limit: int = Query(default=200, ge=1, le=1000),
-        offset: int = Query(default=0, ge=0),
+        offset: SQLiteNonNegativeInt64Query = 0,
     ) -> list[dict[str, object]]:
         return AuditService(database).list_events(
             event_type=event_type,

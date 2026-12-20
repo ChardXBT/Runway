@@ -14,6 +14,7 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -213,6 +214,10 @@ class SearchRun(Base):
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     result_count: Mapped[int] = mapped_column(Integer, default=0)
     error_summary: Mapped[str | None] = mapped_column(Text)
+    owner_token: Mapped[str | None] = mapped_column(String(128))
+    heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True)
+    lease_version: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
 
 
 class CandidateImage(Base):
@@ -269,6 +274,10 @@ class GenerationRun(Base):
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     error_summary: Mapped[str | None] = mapped_column(Text)
     selection_diagnostics_json: Mapped[str] = mapped_column(Text, default="{}")
+    owner_token: Mapped[str | None] = mapped_column(String(128))
+    heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True)
+    lease_version: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
 
 
 class Proposal(Base, TimestampMixin):
@@ -317,6 +326,27 @@ class Proposal(Base, TimestampMixin):
     scheduled_verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
+class LineupSlotClaim(Base, TimestampMixin):
+    """Database-backed one-post-per-channel-day Lineup claim.
+
+    The unique (channel_id, slot_date) key is the cross-process enforcement
+    boundary. `slot_date` is always the date in the channel's configured
+    timezone, not the date in whatever offset the timestamp was stored with.
+    """
+
+    __tablename__ = "lineup_slot_claims"
+    __table_args__ = (
+        UniqueConstraint("channel_id", "slot_date", name="uq_lineup_slot_channel_date"),
+        UniqueConstraint("proposal_id", name="uq_lineup_slot_proposal"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    channel_id: Mapped[int] = mapped_column(ForeignKey("channels.id"))
+    proposal_id: Mapped[int] = mapped_column(ForeignKey("proposals.id"))
+    slot_date: Mapped[date] = mapped_column(Date)
+    scheduled_publish_at: Mapped[str] = mapped_column(String(40))
+
+
 class ProposalEvent(Base):
     __tablename__ = "proposal_events"
 
@@ -359,6 +389,20 @@ class PublishAttempt(Base):
             "publisher",
             "id",
         ),
+        Index(
+            "uq_publish_attempts_live_proposal_publisher",
+            "proposal_id",
+            "publisher",
+            unique=True,
+            sqlite_where=text(
+                "(status IN ('prepared', 'queued') AND submitted_at IS NULL "
+                "AND completed_at IS NULL) OR "
+                "(status = 'submitting' AND submitted_at IS NOT NULL "
+                "AND completed_at IS NULL) OR "
+                "(status = 'blocked_session' AND submitted_at IS NULL "
+                "AND completed_at IS NOT NULL)"
+            ),
+        ),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -376,6 +420,17 @@ class PublishAttempt(Base):
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     submitted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class PublisherBrowserLease(Base):
+    __tablename__ = "publisher_browser_leases"
+
+    publisher: Mapped[str] = mapped_column(String(80), primary_key=True)
+    owner_token: Mapped[str] = mapped_column(String(128))
+    attempt_id: Mapped[int | None] = mapped_column(ForeignKey("publish_attempts.id"))
+    acquired_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    heartbeat_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    expires_at_epoch: Mapped[float] = mapped_column(Float)
 
 
 class ModelRun(Base):
@@ -550,6 +605,7 @@ class RepresentationSetItem(Base):
         ForeignKey("representation_records.id"), index=True
     )
     attempts: Mapped[int] = mapped_column(Integer, default=0)
+    claimed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     error_summary: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
@@ -1647,6 +1703,14 @@ class PlatformAction(Base):
 
 class SyncRun(Base):
     __tablename__ = "sync_runs"
+    __table_args__ = (
+        Index(
+            "ux_sync_runs_account_running",
+            "account_id",
+            unique=True,
+            sqlite_where=text("status = 'running'"),
+        ),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     account_id: Mapped[int] = mapped_column(ForeignKey("connected_accounts.id"), index=True)
@@ -1658,6 +1722,10 @@ class SyncRun(Base):
     items_fetched: Mapped[int] = mapped_column(Integer, default=0)
     quota_units_estimate: Mapped[int] = mapped_column(Integer, default=0)
     error_summary: Mapped[str | None] = mapped_column(Text)
+    owner_token: Mapped[str | None] = mapped_column(String(128))
+    heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True)
+    lease_version: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
 
 
 class SyncCursor(Base):

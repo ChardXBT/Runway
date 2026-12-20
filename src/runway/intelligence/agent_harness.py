@@ -386,6 +386,8 @@ class IntelligenceAgentHarness:
         budget_json: str,
         config_hash: str,
         owner: str,
+        allow_retry_failed: bool = False,
+        recover_stale_running: bool = False,
     ) -> _RunClaim:
         self._ensure_same_logical_request(
             existing,
@@ -409,6 +411,11 @@ class IntelligenceAgentHarness:
         now = self._now()
         lease_expiry = self._lease_expiry()
         if existing.status == "failed":
+            if not allow_retry_failed:
+                raise AgentRunConflictError(
+                    f"agent run {key!r} already exists with status 'failed'; "
+                    "pass allow_retry_failed=True only when re-execution is safe"
+                )
             result = session.execute(
                 update(IntelligenceAgentRun)
                 .where(
@@ -435,6 +442,11 @@ class IntelligenceAgentHarness:
             if not expired:
                 raise AgentRunConflictError(
                     f"agent run {key!r} is already claimed by another execution"
+                )
+            if not recover_stale_running:
+                raise AgentRunConflictError(
+                    f"agent run {key!r} has an expired lease with unknown prior outcome; "
+                    "pass recover_stale_running=True only when re-execution is safe"
                 )
             lease_predicate = (
                 IntelligenceAgentRun.lease_expires_at.is_(None)
@@ -506,6 +518,8 @@ class IntelligenceAgentHarness:
         input_json: str,
         budget_json: str,
         config_hash: str,
+        allow_retry_failed: bool = False,
+        recover_stale_running: bool = False,
     ) -> _RunClaim:
         owner = f"lease-{uuid.uuid4().hex}"
         for claim_attempt in range(2):
@@ -526,6 +540,8 @@ class IntelligenceAgentHarness:
                             budget_json=budget_json,
                             config_hash=config_hash,
                             owner=owner,
+                            allow_retry_failed=allow_retry_failed,
+                            recover_stale_running=recover_stale_running,
                         )
                     run = IntelligenceAgentRun(
                         channel_id=channel_id,
@@ -855,6 +871,8 @@ class IntelligenceAgentHarness:
         handler: AgentHandler,
         budget: AgentBudget | None = None,
         run_key: str | None = None,
+        allow_retry_failed: bool = False,
+        recover_stale_running: bool = False,
     ) -> tuple[int, AgentOutputEnvelope]:
         spec = self.registry.resolve(capability)
         validated_input = spec.input_type.model_validate(input_value)
@@ -884,6 +902,8 @@ class IntelligenceAgentHarness:
             input_json=input_json,
             budget_json=budget_json,
             config_hash=config_hash,
+            allow_retry_failed=allow_retry_failed,
+            recover_stale_running=recover_stale_running,
         )
         if claim.replay_output_json is not None:
             payload: object = json.loads(claim.replay_output_json)
@@ -1008,6 +1028,8 @@ class IntelligenceAgentHarness:
         risk_route: str,
         budget: AgentBudget | None = None,
         run_key: str | None = None,
+        allow_retry_failed: bool = False,
+        recover_stale_running: bool = False,
     ) -> tuple[int, dict[str, AgentOutputEnvelope]]:
         """Execute multiple real capabilities under one persisted parent run."""
 
@@ -1055,6 +1077,8 @@ class IntelligenceAgentHarness:
             input_json=input_json,
             budget_json=budget_json,
             config_hash=configuration_hash(configuration),
+            allow_retry_failed=allow_retry_failed,
+            recover_stale_running=recover_stale_running,
         )
         if claim.replay_output_json is not None:
             payload = json.loads(claim.replay_output_json)

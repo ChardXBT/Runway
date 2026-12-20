@@ -140,8 +140,10 @@ vectors, and passing activation gates may become active.
 
 Each item is a checkpoint for one exact `(entity_type, entity_id, field,
 source_content_hash)` identity. It links to one `representation_record` after a
-successful bounded backfill. Attempts and failures are retained, making the
-backfill resumable and diagnosable.
+successful bounded backfill. Claims carry a UTC lease timestamp and attempts act as
+fencing generations, so expired or interrupted `running` items can be requeued without
+letting a stale worker overwrite a newer claim. Attempts and failures are retained,
+making the backfill resumable and diagnosable.
 
 ### `representation_records`
 
@@ -173,8 +175,11 @@ A run key is the idempotency key for one immutable logical request. Replay or
 retry requires the same channel, typed input, and configuration hash; a key
 reused for a different logical request conflicts instead of replacing or
 joining unrelated work. A completed or abstained row returns its persisted
-terminal output without re-executing. A failed row may be retried by the same
-logical request: the retry receives a fresh invocation budget under the same
+terminal output without re-executing. By default, a failed row fails closed
+with `AgentRunConflictError` so callers cannot accidentally redispatch a
+provider request with an unknown outcome; only when the caller explicitly passes
+`allow_retry_failed=True` may the same logical request retry the failed row.
+An authorized retry receives a fresh invocation budget under the same
 execution configuration, while step attempt numbers and the parent attempt
 count remain monotonic across the row's history. A pipeline retry re-enters its
 deterministic sequence from the first step; prior step rows remain as history
@@ -191,9 +196,11 @@ colliding persisted identity. Logical-input comparison is type strict, so JSON
 Steps record deterministic sequence and monotonic bounded attempts, typed
 input/output, budget and usage snapshots, timeout, linked artifact identity,
 and failure classification. While a run is active its owner renews a short
-lease; if the lease is absent or expired, the identical request may atomically
-reclaim the row. Reclaiming marks orphaned in-flight steps failed as stale
-lease interruptions, then appends new attempts rather than overwriting history.
+lease; if the lease is absent or expired, claiming fails closed with
+`AgentRunConflictError` by default because the prior execution outcome may be
+unknown. Only when the caller explicitly passes `recover_stale_running=True`
+may the identical request atomically reclaim the row. Reclaiming marks orphaned
+in-flight steps failed as stale lease interruptions, then appends new attempts rather than overwriting history.
 Conditional owner fencing rejects a delayed completion from the prior owner, so
 out-of-order zombie completion cannot replace the recovered terminal output.
 

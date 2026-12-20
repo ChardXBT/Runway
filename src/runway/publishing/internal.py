@@ -6,6 +6,7 @@ from sqlalchemy import select
 
 from runway.config import Settings
 from runway.db.base import Database
+from runway.db.identifiers import validate_database_id
 from runway.db.models import CandidateImage, MediaAsset, Proposal, ProposalEvent
 from runway.db.repositories import audit, get_channel
 from runway.domain.enums import ProposalStatus
@@ -33,6 +34,7 @@ class InternalPublisher:
         )
 
     async def prepare_post(self, proposal_id: int) -> PreparedPost:
+        validate_database_id(proposal_id, name="proposal_id")
         with self.database.session() as session:
             channel_id = get_channel(session, self.settings.channel_handle).id
             proposal = session.scalar(
@@ -60,6 +62,7 @@ class InternalPublisher:
             )
 
     async def schedule_post(self, proposal_id: int) -> PublishResult:
+        validate_database_id(proposal_id, name="proposal_id")
         await self.prepare_post(proposal_id)
         with self.database.session() as session:
             channel_id = get_channel(session, self.settings.channel_handle).id
@@ -98,6 +101,7 @@ class InternalPublisher:
         )
 
     async def verify_scheduled_post(self, proposal_id: int) -> VerificationResult:
+        validate_database_id(proposal_id, name="proposal_id")
         with self.database.session() as session:
             channel_id = get_channel(session, self.settings.channel_handle).id
             proposal = session.scalar(

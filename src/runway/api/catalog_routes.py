@@ -5,11 +5,13 @@ from typing import Any
 from fastapi import APIRouter, Header, HTTPException, Query
 from pydantic import BaseModel, Field
 
+from runway.api.pagination import SQLiteNonNegativeInt64Query
 from runway.capture.schemas import BrowserDomSnapshot
 from runway.capture.service import CaptureService
 from runway.catalog.service import CatalogService
 from runway.config import Settings
 from runway.db.base import Database
+from runway.db.identifiers import DatabaseId
 
 
 class FixtureCaptureRequest(BaseModel):
@@ -81,7 +83,7 @@ def build_catalog_router(database: Database, settings: Settings) -> APIRouter:
     @router.get("/catalog")
     def catalog_list(
         limit: int = Query(default=50, ge=1, le=500),
-        offset: int = Query(default=0, ge=0),
+        offset: SQLiteNonNegativeInt64Query = 0,
         search: str | None = None,
         post_type: str | None = None,
         training_eligible: bool | None = None,
@@ -99,14 +101,14 @@ def build_catalog_router(database: Database, settings: Settings) -> APIRouter:
         )
 
     @router.patch("/catalog/{post_id}/eligibility")
-    def update_eligibility(post_id: int, payload: EligibilityRequest) -> dict[str, object]:
+    def update_eligibility(post_id: DatabaseId, payload: EligibilityRequest) -> dict[str, object]:
         try:
             return catalog.set_training_eligibility(post_id, payload.is_training_eligible)
         except LookupError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @router.get("/catalog/{post_id}")
-    def catalog_detail(post_id: int) -> dict[str, object]:
+    def catalog_detail(post_id: DatabaseId) -> dict[str, object]:
         try:
             return catalog.detail(post_id)
         except LookupError as exc:

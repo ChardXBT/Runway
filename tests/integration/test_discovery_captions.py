@@ -2,6 +2,7 @@ import json
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from sqlalchemy import select
 
 from runway.analysis.schemas import SearchPlan, SearchQueryFamily
 from runway.analysis.service import AnalysisService
@@ -10,7 +11,14 @@ from runway.captions.visual_consensus import candidate_analysis_from_mapping
 from runway.capture.service import CaptureService
 from runway.config import Settings
 from runway.db.base import Database
-from runway.db.models import SearchRun
+from runway.db.job_leases import (
+    LeaseLost,
+    complete_stale_run,
+    finish_owned_run,
+    lease_claim_fields,
+    new_owner_token,
+)
+from runway.db.models import CandidateImage, SearchRun
 from runway.db.repositories import get_channel
 from runway.discovery.providers import (
     BrowserSearchProvider,
@@ -352,6 +360,194 @@ def test_discovery_recovers_abandoned_runs_without_touching_active_ones(
         assert active is not None
         assert active.status == "running"
         assert active.completed_at is None
+
+
+def test_discovery_recovery_uses_lease_heartbeat_and_blocks_out_of_order_completion(
+    database: Database,
+    settings: Settings,
+) -> None:
+    now = datetime.now(UTC)
+    owner = new_owner_token()
+    live_owner = new_owner_token()
+    live_lease = lease_claim_fields(live_owner, lease_duration=timedelta(minutes=5), now=now)
+    with database.session() as session:
+        channel_id = get_channel(session, settings.channel_handle).id
+        timed_out = SearchRun(
+            channel_id=channel_id,
+            style_profile_id=None,
+            query_plan_json="{}",
+            provider="archives",
+            status="running",
+            started_at=now,
+            owner_token=owner,
+            heartbeat_at=now - timedelta(minutes=10),
+            lease_expires_at=now - timedelta(seconds=1),
+            lease_version=1,
+        )
+        long_live = SearchRun(
+            channel_id=channel_id,
+            style_profile_id=None,
+            query_plan_json="{}",
+            provider="archives",
+            status="running",
+            started_at=now - timedelta(hours=10),
+            owner_token=live_owner,
+            heartbeat_at=live_lease["heartbeat_at"],
+            lease_expires_at=live_lease["lease_expires_at"],
+            lease_version=live_lease["lease_version"],
+        )
+        clock_regressed = SearchRun(
+            channel_id=channel_id,
+            style_profile_id=None,
+            query_plan_json="{}",
+            provider="archives",
+            status="running",
+            started_at=now + timedelta(hours=1),
+            owner_token=new_owner_token(),
+            heartbeat_at=now + timedelta(hours=1),
+            lease_expires_at=now + timedelta(hours=1, minutes=5),
+            lease_version=1,
+        )
+        session.add_all([timed_out, long_live, clock_regressed])
+        session.flush()
+        timed_out_id = timed_out.id
+        long_live_id = long_live.id
+        clock_regressed_id = clock_regressed.id
+    # Dispose the original engine and build a new one, as a service restart
+    # after a crash would; no in-memory state or open connection carries over.
+    database.engine.dispose()
+    restarted_database = Database(settings)
+    assert DiscoveryService(restarted_database, settings)._recover_stale_runs() == 1
+
+    with restarted_database.session() as session:
+        timed_out = session.get(SearchRun, timed_out_id)
+        long_live = session.get(SearchRun, long_live_id)
+        clock_regressed = session.get(SearchRun, clock_regressed_id)
+        assert timed_out is not None
+        assert timed_out.status == "failed"
+        assert "without a valid lease" in str(timed_out.error_summary)
+        assert long_live is not None
+        assert long_live.status == "running"
+        assert clock_regressed is not None
+        assert clock_regressed.status == "running"
+        assert not finish_owned_run(
+            session,
+            SearchRun,
+            timed_out_id,
+            owner,
+            {"status": "completed", "completed_at": datetime.now(UTC), "error_summary": None},
+        )
+        assert timed_out.status == "failed"
+        assert "without a valid lease" in str(timed_out.error_summary)
+
+
+@pytest.mark.asyncio
+async def test_discovery_normal_entrypoint_closes_crashed_lease_and_completes_owned_run(
+    database: Database,
+    settings: Settings,
+) -> None:
+    CaptureService(database, settings).run_fixture()
+    await AnalysisService(database, settings).analyze_history()
+    await StyleProfileService(database, settings).build()
+    now = datetime.now(UTC)
+    crashed_owner = new_owner_token()
+    with database.session() as session:
+        channel_id = get_channel(session, settings.channel_handle).id
+        crashed = SearchRun(
+            channel_id=channel_id,
+            style_profile_id=None,
+            query_plan_json="{}",
+            provider="archives",
+            status="running",
+            started_at=now,
+            owner_token=crashed_owner,
+            heartbeat_at=now - timedelta(minutes=10),
+            lease_expires_at=now - timedelta(seconds=1),
+            lease_version=1,
+        )
+        session.add(crashed)
+        session.flush()
+        crashed_id = crashed.id
+
+    result = await DiscoveryService(database, settings).discover(
+        days=1,
+        provider_name="fixture",
+        dry_run=True,
+    )
+
+    assert result["status"] in {"completed", "completed_with_errors"}
+    assert int(result["run_id"]) != crashed_id
+    with database.session() as session:
+        crashed_run = session.get(SearchRun, crashed_id)
+        current_run = session.get(SearchRun, int(result["run_id"]))
+        assert crashed_run is not None
+        assert crashed_run.status == "failed"
+        assert "without a valid lease" in str(crashed_run.error_summary)
+        assert current_run is not None
+        assert current_run.status == "completed"
+        assert current_run.owner_token
+        assert current_run.heartbeat_at is not None
+        assert current_run.lease_expires_at is not None
+
+
+@pytest.mark.asyncio
+async def test_discovery_candidate_rows_cannot_commit_after_stale_recovery(
+    database: Database,
+    settings: Settings,
+) -> None:
+    now = datetime.now(UTC)
+    owner = new_owner_token()
+    lease = lease_claim_fields(owner, lease_duration=timedelta(minutes=5), now=now)
+    with database.session() as session:
+        channel_id = get_channel(session, settings.channel_handle).id
+        run = SearchRun(
+            channel_id=channel_id,
+            style_profile_id=None,
+            query_plan_json="{}",
+            provider="fixture",
+            status="running",
+            started_at=now,
+            owner_token=owner,
+            heartbeat_at=lease["heartbeat_at"],
+            lease_expires_at=lease["lease_expires_at"],
+            lease_version=lease["lease_version"],
+        )
+        session.add(run)
+        session.flush()
+        run_id = run.id
+    with database.session() as session:
+        assert complete_stale_run(
+            session,
+            SearchRun,
+            run_id,
+            owner_token=owner,
+            lease_version=lease["lease_version"],
+            values={"status": "failed", "completed_at": datetime.now(UTC)},
+        )
+
+    with pytest.raises(LeaseLost):
+        await DiscoveryService(database, settings)._process_result(
+            run_id,
+            owner,
+            ImageSearchResult(
+                search_query="synthetic fixture",
+                result_rank=1,
+                source_page_url="https://fixture.local/gallery/candidate-01",
+                direct_image_url="fixture://candidate-01",
+                source_domain="fixture.local",
+                original_width=720,
+                original_height=540,
+                rights_status="creator_owned",
+                provider_metadata={"fixture": True},
+            ),
+            [],
+        )
+
+    with database.session() as session:
+        assert (
+            session.scalar(select(CandidateImage).where(CandidateImage.search_run_id == run_id))
+            is None
+        )
 
 
 def test_recent_search_queries_are_newest_first_deduplicated_and_bounded(

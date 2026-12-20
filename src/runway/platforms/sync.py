@@ -7,10 +7,23 @@ from collections.abc import Callable
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, or_, select, update
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
 
 from runway.config import Settings
 from runway.db.base import Database
+from runway.db.job_leases import (
+    DEFAULT_LEASE_DURATION,
+    LeaseLost,
+    RunLeaseHeartbeat,
+    complete_stale_run,
+    finish_owned_run,
+    lease_claim_fields,
+    new_owner_token,
+    owned_run_fence,
+    run_lease_expired,
+)
 from runway.db.models import (
     AccountMetricDay,
     AccountMetricSnapshot,
@@ -23,6 +36,7 @@ from runway.db.models import (
     SyncRun,
     utcnow,
 )
+from runway.platforms.account_metadata import metadata_dict
 from runway.platforms.base import (
     AuthorizationExpired,
     CapabilityUnsupported,
@@ -81,25 +95,35 @@ class SyncService:
                 self._locks[account_id] = lock
             return lock
 
-    def mark_stale_runs_failed(self) -> int:
-        """Fail runs left in `running` state for longer than STALE_RUN_AGE."""
-        cutoff = datetime.now(UTC) - STALE_RUN_AGE
+    def mark_stale_runs_failed(self, account_id: int | None = None) -> int:
+        """Fail running rows whose persisted lease or legacy age proves them stale."""
+        now = datetime.now(UTC)
         marked = 0
         with self.database.session() as session:
-            runs = session.scalars(select(SyncRun).where(SyncRun.status == "running")).all()
+            statement = select(SyncRun).where(SyncRun.status == "running")
+            if account_id is not None:
+                statement = statement.where(SyncRun.account_id == account_id)
+            runs = session.scalars(statement).all()
             for run in runs:
-                started = run.started_at
-                if started.tzinfo is None:
-                    started = started.replace(tzinfo=UTC)
-                if started < cutoff:
-                    run.status = "failed"
-                    run.completed_at = utcnow()
-                    run.error_summary = "interrupted"
+                if not run_lease_expired(run, now, fallback_after=STALE_RUN_AGE):
+                    continue
+                if complete_stale_run(
+                    session,
+                    SyncRun,
+                    run.id,
+                    owner_token=run.owner_token,
+                    lease_version=run.lease_version,
+                    values={
+                        "status": "failed",
+                        "completed_at": utcnow(),
+                        "error_summary": "interrupted",
+                    },
+                ):
                     marked += 1
         return marked
 
     def _has_recent_running_run(self, account_id: int) -> bool:
-        cutoff = datetime.now(UTC) - STALE_RUN_AGE
+        now = datetime.now(UTC)
         with self.database.session() as session:
             runs = session.scalars(
                 select(SyncRun).where(
@@ -107,21 +131,21 @@ class SyncService:
                     SyncRun.status == "running",
                 )
             ).all()
-            for run in runs:
-                started = run.started_at
-                if started.tzinfo is None:
-                    started = started.replace(tzinfo=UTC)
-                if started >= cutoff:
-                    return True
-        return False
+            return any(
+                not run_lease_expired(run, now, fallback_after=STALE_RUN_AGE) for run in runs
+            )
 
     # -------------------------------------------------------------------- run
 
-    def _begin_run(self, account_id: int, trigger: str) -> tuple[threading.Lock, int]:
+    def _begin_run(self, account_id: int, trigger: str) -> tuple[threading.Lock, int, str]:
         lock = self._account_lock(account_id)
         if not lock.acquire(blocking=False):
             raise SyncRunInProgress(f"account {account_id} already has a sync in progress")
         try:
+            # Admission must close expired rows rather than merely ignore them;
+            # otherwise a crashed worker remains `running` forever while new
+            # syncs accumulate beside it.
+            self.mark_stale_runs_failed(account_id=account_id)
             if self._has_recent_running_run(account_id):
                 raise SyncRunInProgress(f"account {account_id} already has a running sync")
             with self.database.session() as session:
@@ -134,31 +158,58 @@ class SyncService:
                     raise SyncAccountDisconnected(
                         f"account {account_id} is disconnected; reconnect it before syncing"
                     )
-                run = SyncRun(account_id=account_id, trigger=trigger, status="running")
+                owner_token = new_owner_token()
+                lease = lease_claim_fields(owner_token, lease_duration=DEFAULT_LEASE_DURATION)
+                run = SyncRun(
+                    account_id=account_id,
+                    trigger=trigger,
+                    status="running",
+                    owner_token=owner_token,
+                    heartbeat_at=lease["heartbeat_at"],
+                    lease_expires_at=lease["lease_expires_at"],
+                    lease_version=lease["lease_version"],
+                )
                 session.add(run)
-                session.flush()
-                return lock, run.id
+                try:
+                    session.flush()
+                except IntegrityError as exc:
+                    detail = str(exc.orig)
+                    if (
+                        "ux_sync_runs_account_running" not in detail
+                        and "UNIQUE constraint failed: sync_runs.account_id" not in detail
+                    ):
+                        raise
+                    raise SyncRunInProgress(
+                        f"account {account_id} already has a running sync"
+                    ) from exc
+                return lock, run.id, owner_token
         except BaseException:
             lock.release()
             raise
 
     def run(self, account_id: int, trigger: str = "manual") -> SyncRun:
-        lock, run_id = self._begin_run(account_id, trigger)
+        lock, run_id, owner_token = self._begin_run(account_id, trigger)
+        heartbeat = RunLeaseHeartbeat(self.database, SyncRun, run_id, owner_token)
+        heartbeat.start()
         try:
-            self._execute(run_id, account_id)
+            self._execute(run_id, account_id, owner_token, heartbeat)
         finally:
+            heartbeat.stop()
             lock.release()
         return self.get_run(run_id)
 
     def start_background(self, account_id: int, trigger: str = "manual") -> SyncRun:
-        lock, run_id = self._begin_run(account_id, trigger)
+        lock, run_id, owner_token = self._begin_run(account_id, trigger)
+        heartbeat = RunLeaseHeartbeat(self.database, SyncRun, run_id, owner_token)
+        heartbeat.start()
 
         def worker() -> None:
             try:
-                self._execute(run_id, account_id)
+                self._execute(run_id, account_id, owner_token, heartbeat)
             except Exception:  # noqa: BLE001
                 logger.exception("background sync failed for account %s", account_id)
             finally:
+                heartbeat.stop()
                 lock.release()
 
         try:
@@ -170,11 +221,13 @@ class SyncService:
         except Exception:
             # The worker never started, so nothing else will release the lock
             # or finish the run; unwind both before surfacing the failure.
+            heartbeat.stop()
             lock.release()
             try:
                 self._finish_run(
                     run_id,
                     account_id,
+                    owner_token=owner_token,
                     status="failed",
                     steps=[],
                     items_fetched=0,
@@ -194,7 +247,13 @@ class SyncService:
             session.expunge(run)
             return run
 
-    def _execute(self, run_id: int, account_id: int) -> None:
+    def _execute(
+        self,
+        run_id: int,
+        account_id: int,
+        owner_token: str,
+        heartbeat: RunLeaseHeartbeat,
+    ) -> None:
         # Every path out of this method must finish the run; an exception that
         # escapes before a step records its own failure (e.g. a transport error
         # in ensure_fresh or a provider construction failure) would otherwise
@@ -206,22 +265,30 @@ class SyncService:
         try:
             final_status = "completed"
             error_summary: str | None = None
+            account_error_finalized = False
 
             provider = self.registry.provider(Platform(self._account_platform(account_id)))
 
+            token_ref_used: str | None = None
             try:
-                token = self.ensure_fresh(account_id)
+                token, token_ref_used = self._ensure_fresh_with_ref(account_id)
             except AuthorizationExpired as exc:
                 detail = safe_error_summary(exc)
-                self._finish_account_needs_reauth(account_id, detail)
+                self._finish_account_needs_reauth(
+                    account_id,
+                    detail,
+                    token_ref=getattr(exc, "token_ref", None),
+                )
                 self._finish_run(
                     run_id,
                     account_id,
+                    owner_token=owner_token,
                     status="failed",
                     steps=steps,
                     items_fetched=items_fetched,
                     quota_units=quota_units,
                     error_summary=detail,
+                    account_error_finalized=True,
                 )
                 return
             except ProviderError as exc:
@@ -231,6 +298,7 @@ class SyncService:
                 self._finish_run(
                     run_id,
                     account_id,
+                    owner_token=owner_token,
                     status="failed",
                     steps=steps,
                     items_fetched=items_fetched,
@@ -240,17 +308,30 @@ class SyncService:
                 return
 
             steps_to_run: list[tuple[str, Callable[[], dict[str, int]]]] = [
-                ("identity", lambda: self._step_identity(provider, account_id, token)),
-                ("content", lambda: self._step_content(provider, account_id, token)),
+                (
+                    "identity",
+                    lambda: self._step_identity(provider, account_id, token, (run_id, owner_token)),
+                ),
+                (
+                    "content",
+                    lambda: self._step_content(provider, account_id, token, (run_id, owner_token)),
+                ),
                 (
                     "content_metrics",
-                    lambda: self._step_content_metrics(provider, account_id, token),
+                    lambda: self._step_content_metrics(
+                        provider, account_id, token, (run_id, owner_token)
+                    ),
                 ),
                 (
                     "account_daily_metrics",
-                    lambda: self._step_daily_metrics(provider, account_id, token),
+                    lambda: self._step_daily_metrics(
+                        provider, account_id, token, (run_id, owner_token)
+                    ),
                 ),
-                ("comments", lambda: self._step_comments(provider, account_id, token)),
+                (
+                    "comments",
+                    lambda: self._step_comments(provider, account_id, token, (run_id, owner_token)),
+                ),
             ]
             for name, step in steps_to_run:
                 record: dict[str, Any] = {
@@ -261,18 +342,26 @@ class SyncService:
                     "quota_units": 0,
                 }
                 try:
+                    heartbeat.require()
                     result = step()
                     record["items"] = result.get("items", 0)
                     record["quota_units"] = result.get("quota_units", 0)
                     items_fetched += int(result.get("items", 0))
                     quota_units += int(result.get("quota_units", 0))
+                except LeaseLost:
+                    raise
                 except AuthorizationExpired as exc:
                     record["status"] = "failed"
                     record["error"] = safe_error_summary(exc)
                     final_status = "failed"
                     error_summary = record["error"]
                     steps.append(record)
-                    self._finish_account_needs_reauth(account_id, record["error"])
+                    self._finish_account_needs_reauth(
+                        account_id,
+                        record["error"],
+                        token_ref=token_ref_used,
+                    )
+                    account_error_finalized = True
                     break
                 except CapabilityUnsupported as exc:
                     record["status"] = "skipped"
@@ -298,11 +387,13 @@ class SyncService:
             self._finish_run(
                 run_id,
                 account_id,
+                owner_token=owner_token,
                 status=final_status,
                 steps=steps,
                 items_fetched=items_fetched,
                 quota_units=quota_units,
                 error_summary=error_summary,
+                account_error_finalized=account_error_finalized,
             )
         except Exception as exc:  # noqa: BLE001
             logger.exception("sync run %s failed for account %s", run_id, account_id)
@@ -310,6 +401,7 @@ class SyncService:
                 self._finish_run(
                     run_id,
                     account_id,
+                    owner_token=owner_token,
                     status="failed",
                     steps=steps,
                     items_fetched=items_fetched,
@@ -320,15 +412,15 @@ class SyncService:
                 logger.exception("could not record failure for sync run %s", run_id)
 
     def ensure_fresh(self, account_id: int) -> TokenSet:
+        return self._ensure_fresh_with_ref(account_id)[0]
+
+    def _ensure_fresh_with_ref(self, account_id: int) -> tuple[TokenSet, str]:
         with self.database.session() as session:
             account = session.get(ConnectedAccount, account_id)
             if account is None:
                 raise SyncAccountMissing(f"account {account_id} does not exist")
-            token_ref = account.token_ref
             platform = account.platform
-        if not token_ref:
-            raise AuthorizationExpired("account has no stored token", status=401)
-        return self.registry.fresh_token(Platform(platform), token_ref)
+        return self.registry.fresh_account_token_with_ref(Platform(platform), account_id)
 
     def _account_platform(self, account_id: int) -> str:
         with self.database.session() as session:
@@ -337,44 +429,85 @@ class SyncService:
                 raise SyncAccountMissing(f"account {account_id} does not exist")
             return str(account.platform)
 
-    def _finish_account_needs_reauth(self, account_id: int, detail: str) -> None:
+    def _finish_account_needs_reauth(
+        self,
+        account_id: int,
+        detail: str,
+        *,
+        token_ref: str | None,
+    ) -> None:
         with self.database.session() as session:
-            account = session.get(ConnectedAccount, account_id)
-            if account is not None:
-                account.status = "needs_reauth"
-                account.last_error = detail
+            session.execute(
+                update(ConnectedAccount)
+                .where(
+                    ConnectedAccount.id == account_id,
+                    ConnectedAccount.status != "disconnected",
+                    ConnectedAccount.token_ref == token_ref,
+                )
+                .values(status="needs_reauth", last_error=detail)
+            )
 
     def _finish_run(
         self,
         run_id: int,
         account_id: int,
         *,
+        owner_token: str,
         status: str,
         steps: list[dict[str, Any]],
         items_fetched: int,
         quota_units: int,
         error_summary: str | None,
+        account_error_finalized: bool = False,
     ) -> None:
+        finished_at = utcnow()
         with self.database.session() as session:
-            run = session.get(SyncRun, run_id)
-            if run is not None:
-                run.status = status
-                run.completed_at = utcnow()
-                run.steps_json = json.dumps(steps)
-                run.items_fetched = items_fetched
-                run.quota_units_estimate = quota_units
-                run.error_summary = error_summary
+            finished = finish_owned_run(
+                session,
+                SyncRun,
+                run_id,
+                owner_token,
+                {
+                    "status": status,
+                    "completed_at": finished_at,
+                    "steps_json": json.dumps(steps),
+                    "items_fetched": items_fetched,
+                    "quota_units_estimate": quota_units,
+                    "error_summary": error_summary,
+                },
+            )
+            if not finished:
+                logger.warning(
+                    "sync run %s terminal write skipped because ownership was lost",
+                    run_id,
+                )
+                return
             account = session.get(ConnectedAccount, account_id)
             if account is not None:
-                account.last_sync_at = utcnow()
+                account.last_sync_at = finished_at
                 account.last_sync_status = status
-                if status == "failed" and error_summary:
+                if status == "failed" and error_summary and not account_error_finalized:
                     account.last_error = error_summary
 
     # ------------------------------------------------------------------ steps
 
+    @staticmethod
+    def _fence(
+        session: Session,
+        lease: tuple[int, str] | None,
+    ) -> None:
+        if lease is None:
+            return
+        run_id, owner_token = lease
+        if not owned_run_fence(session, SyncRun, run_id, owner_token):
+            raise LeaseLost(f"sync run {run_id} lease is no longer owned")
+
     def _step_identity(
-        self, provider: PlatformProvider, account_id: int, token: TokenSet
+        self,
+        provider: PlatformProvider,
+        account_id: int,
+        token: TokenSet,
+        lease: tuple[int, str] | None = None,
     ) -> dict[str, int]:
         identity = provider.fetch_identity(token)
         totals: dict[str, int | float | None] = {}
@@ -389,6 +522,7 @@ class SyncService:
                 )
         now = utcnow()
         with self.database.session() as session:
+            self._fence(session, lease)
             account = session.get(ConnectedAccount, account_id)
             if account is None:
                 raise SyncAccountMissing(f"account {account_id} does not exist")
@@ -398,7 +532,7 @@ class SyncService:
             account.profile_url = identity.profile_url
             account.account_type = identity.account_type
             account.last_verified_at = now
-            metadata = json.loads(account.metadata_json or "{}")
+            metadata = metadata_dict(account.metadata_json)
             metadata["raw"] = identity.raw
             if totals:
                 metadata["total_value_metrics"] = totals
@@ -418,7 +552,11 @@ class SyncService:
         return {"items": 1, "quota_units": 1}
 
     def _step_content(
-        self, provider: PlatformProvider, account_id: int, token: TokenSet
+        self,
+        provider: PlatformProvider,
+        account_id: int,
+        token: TokenSet,
+        lease: tuple[int, str] | None = None,
     ) -> dict[str, int]:
         max_items = self.settings.platform_sync_max_content_items
         scope = "content"
@@ -431,12 +569,12 @@ class SyncService:
         page = provider.list_content(token, cursor=None, limit=min(50, max_items))
         quota += page.quota_units
         if page.items:
-            self._store_content_page(account_id, provider.platform.value, page.items)
+            self._store_content_page(account_id, provider.platform.value, page.items, lease=lease)
             items += len(page.items)
         head_next = page.next_cursor
 
         if stored.get("complete"):
-            self._link_published_targets(provider.platform.value)
+            self._link_published_targets(provider.platform.value, lease=lease)
             return {"items": items, "quota_units": quota}
 
         # Phase b: backfill. Resume from the stored page token, or continue from
@@ -465,23 +603,32 @@ class SyncService:
             cursor = page.next_cursor
             if not page.items:
                 break
-            self._store_content_page(account_id, provider.platform.value, page.items)
+            self._store_content_page(account_id, provider.platform.value, page.items, lease=lease)
             items += len(page.items)
         if cursor is None:
             self._store_cursor(
                 account_id,
                 scope,
                 {"complete": True, "completed_at": iso_utc(datetime.now(UTC))},
+                lease=lease,
             )
         else:
-            self._store_cursor(account_id, scope, {"resume": cursor})
-        self._link_published_targets(provider.platform.value)
+            self._store_cursor(account_id, scope, {"resume": cursor}, lease=lease)
+        self._link_published_targets(provider.platform.value, lease=lease)
         return {"items": items, "quota_units": quota}
 
-    def _store_content_page(self, account_id: int, platform: str, items: list[ContentItem]) -> None:
+    def _store_content_page(
+        self,
+        account_id: int,
+        platform: str,
+        items: list[ContentItem],
+        *,
+        lease: tuple[int, str] | None = None,
+    ) -> None:
         now = utcnow()
         external_ids = [item.external_id for item in items]
         with self.database.session() as session:
+            self._fence(session, lease)
             # One IN query prefetches every existing row for this page; the
             # per-item scalar lookup this replaces was the sync hot path.
             existing_by_external_id = {
@@ -531,9 +678,15 @@ class SyncService:
                     existing.last_seen_at = now
                     self._apply_metric_columns(existing, item.metrics)
 
-    def _link_published_targets(self, platform: str) -> None:
+    def _link_published_targets(
+        self,
+        platform: str,
+        *,
+        lease: tuple[int, str] | None = None,
+    ) -> None:
         """Link pending published draft targets once per run, not per page."""
         with self.database.session() as session:
+            self._fence(session, lease)
             pending = session.scalars(
                 select(DraftTarget).where(
                     DraftTarget.platform == platform,
@@ -596,7 +749,11 @@ class SyncService:
                 setattr(content, column, value)
 
     def _step_content_metrics(
-        self, provider: PlatformProvider, account_id: int, token: TokenSet
+        self,
+        provider: PlatformProvider,
+        account_id: int,
+        token: TokenSet,
+        lease: tuple[int, str] | None = None,
     ) -> dict[str, int]:
         with self.database.session() as session:
             rows = session.scalars(
@@ -615,6 +772,7 @@ class SyncService:
         now = utcnow()
         touched = 0
         with self.database.session() as session:
+            self._fence(session, lease)
             for row in session.scalars(
                 select(PlatformContent).where(
                     PlatformContent.account_id == account_id,
@@ -639,7 +797,11 @@ class SyncService:
         return {"items": touched, "quota_units": (len(external_ids) + 49) // 50}
 
     def _step_daily_metrics(
-        self, provider: PlatformProvider, account_id: int, token: TokenSet
+        self,
+        provider: PlatformProvider,
+        account_id: int,
+        token: TokenSet,
+        lease: tuple[int, str] | None = None,
     ) -> dict[str, int]:
         today = date.today()
         with self.database.session() as session:
@@ -656,6 +818,7 @@ class SyncService:
         metrics = provider.fetch_account_daily_metrics(token, since=since, until=today)
         now = utcnow()
         with self.database.session() as session:
+            self._fence(session, lease)
             for metric in metrics:
                 existing = session.scalar(
                     select(AccountMetricDay).where(
@@ -682,7 +845,11 @@ class SyncService:
         return {"items": len(metrics), "quota_units": 1 if metrics else 0}
 
     def _step_comments(
-        self, provider: PlatformProvider, account_id: int, token: TokenSet
+        self,
+        provider: PlatformProvider,
+        account_id: int,
+        token: TokenSet,
+        lease: tuple[int, str] | None = None,
     ) -> dict[str, int]:
         limit = self.settings.platform_sync_comment_content_limit
         if limit <= 0:
@@ -721,7 +888,12 @@ class SyncService:
                 if not page.items:
                     break
                 items += self._store_comments(
-                    account_id, provider.platform.value, content_id, page.items, now
+                    account_id,
+                    provider.platform.value,
+                    content_id,
+                    page.items,
+                    now,
+                    lease=lease,
                 )
                 cursor = page.next_cursor
                 if cursor is None:
@@ -735,9 +907,12 @@ class SyncService:
         content_id: int,
         items: list[CommentItem],
         now: datetime,
+        *,
+        lease: tuple[int, str] | None = None,
     ) -> int:
         stored = 0
         with self.database.session() as session:
+            self._fence(session, lease)
             for item in items:
                 existing = session.scalar(
                     select(CommentRecord).where(
@@ -810,8 +985,16 @@ class SyncService:
                 return None
             return value if isinstance(value, dict) and value else None
 
-    def _store_cursor(self, account_id: int, scope: str, cursor: dict[str, Any] | None) -> None:
+    def _store_cursor(
+        self,
+        account_id: int,
+        scope: str,
+        cursor: dict[str, Any] | None,
+        *,
+        lease: tuple[int, str] | None = None,
+    ) -> None:
         with self.database.session() as session:
+            self._fence(session, lease)
             row = session.scalar(
                 select(SyncCursor).where(
                     SyncCursor.account_id == account_id,

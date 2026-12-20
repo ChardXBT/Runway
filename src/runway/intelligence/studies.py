@@ -2,8 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
-import tempfile
+import math
 from collections import Counter, defaultdict
 from datetime import UTC, datetime
 from pathlib import Path
@@ -11,6 +10,7 @@ from typing import Literal, cast
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from runway.captions.feature_snapshots import (
@@ -22,6 +22,7 @@ from runway.captions.feature_snapshots import (
 )
 from runway.config import Settings
 from runway.db.base import Database
+from runway.db.identifiers import SQLITE_INT64_MAX
 from runway.db.models import (
     ActiveLearningBatch,
     ActiveLearningSelection,
@@ -40,6 +41,7 @@ from runway.db.models import (
     utcnow,
 )
 from runway.db.repositories import get_channel
+from runway.intelligence.atomic_export import write_text_atomically
 from runway.intelligence.embeddings import configuration_hash
 
 StudySplit = Literal["development", "tuning", "final_holdout"]
@@ -94,6 +96,17 @@ def _scrub_public_metadata_value(value: object) -> object:
     return value
 
 
+def _reject_nonfinite_json_numbers(value: object, *, path: str = "metadata") -> None:
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError(f"{path} contains a non-finite number, which is not strict JSON")
+    if isinstance(value, dict):
+        for key, item in value.items():
+            _reject_nonfinite_json_numbers(item, path=f"{path}.{key}")
+    elif isinstance(value, (list, tuple)):
+        for index, item in enumerate(value):
+            _reject_nonfinite_json_numbers(item, path=f"{path}[{index}]")
+
+
 def _json_contains_text(value: object, needle: str) -> bool:
     stack = [value]
     while stack:
@@ -113,14 +126,14 @@ class BlindStudyCasePlan(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     case_key: str = Field(min_length=1, max_length=128)
-    media_asset_id: int = Field(gt=0)
-    candidate_image_id: int | None = Field(default=None, gt=0)
+    media_asset_id: int = Field(gt=0, le=SQLITE_INT64_MAX)
+    candidate_image_id: int | None = Field(default=None, gt=0, le=SQLITE_INT64_MAX)
     group_key: str = Field(min_length=1, max_length=128)
     split: StudySplit
     baseline_caption: str = Field(min_length=1, max_length=5000)
     challenger_caption: str = Field(min_length=1, max_length=5000)
-    baseline_candidate_id: int | None = Field(default=None, gt=0)
-    challenger_candidate_id: int | None = Field(default=None, gt=0)
+    baseline_candidate_id: int | None = Field(default=None, gt=0, le=SQLITE_INT64_MAX)
+    challenger_candidate_id: int | None = Field(default=None, gt=0, le=SQLITE_INT64_MAX)
     metadata: dict[str, object] = Field(default_factory=dict)
     selection_rationale: dict[str, object] = Field(default_factory=dict)
 
@@ -169,7 +182,7 @@ class ActiveLearningCase(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     entity_type: str = Field(min_length=1, max_length=80)
-    entity_id: int = Field(gt=0)
+    entity_id: int = Field(gt=0, le=SQLITE_INT64_MAX)
     group_key: str = Field(min_length=1, max_length=128)
     split: Literal["development", "tuning"]
     target: RequestedTarget
@@ -179,6 +192,12 @@ class ActiveLearningCase(BaseModel):
     diversity_cluster: str = Field(min_length=1, max_length=128)
     reasons: list[str] = Field(default_factory=list, max_length=20)
     metadata: dict[str, object] = Field(default_factory=dict)
+
+    @field_validator("metadata")
+    @classmethod
+    def reject_nonfinite_metadata(cls, value: dict[str, object]) -> dict[str, object]:
+        _reject_nonfinite_json_numbers(value)
+        return value
 
 
 class BlindStudyService:
@@ -358,7 +377,19 @@ class BlindStudyService:
                 response_count=0,
             )
             session.add(study)
-            session.flush()
+            try:
+                session.flush()
+            except IntegrityError as error:
+                if "blind_studies.study_key" not in str(error.orig):
+                    raise
+                session.rollback()
+                existing = session.scalar(
+                    select(BlindStudy).where(BlindStudy.study_key == study_key).limit(1)
+                )
+                if existing is None:
+                    raise
+                existing_id = int(existing.id)
+                return self.status(existing_id) | {"created": False}
             prepared: list[tuple[str, BlindStudyCasePlan, bool]] = []
             for case in cases:
                 baseline_first = (
@@ -487,19 +518,11 @@ class BlindStudyService:
         ):
             if forbidden and (forbidden in serialized or _json_contains_text(payload, forbidden)):
                 raise RuntimeError("blind export would reveal hidden model provenance")
-        output.parent.mkdir(parents=True, exist_ok=True)
-        descriptor, temporary_name = tempfile.mkstemp(
-            dir=output.parent,
-            prefix="blind-review-",
-            suffix=".tmp",
+        write_text_atomically(
+            output,
+            serialized + "\n",
+            temporary_prefix="blind-review-",
         )
-        try:
-            with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-                handle.write(serialized + "\n")
-            os.replace(temporary_name, output)
-        except BaseException:
-            Path(temporary_name).unlink(missing_ok=True)
-            raise
         with self.database.session() as session:
             loaded = session.get(BlindStudy, study.id)
             if loaded is not None and loaded.status == "planned":
@@ -949,7 +972,24 @@ class ActiveLearningService:
                 selection_count=len(selected),
             )
             session.add(batch)
-            session.flush()
+            try:
+                session.flush()
+            except IntegrityError as error:
+                detail = str(error.orig or error)
+                if (
+                    "uq_active_learning_batch_key" not in detail
+                    and "active_learning_batches.batch_key" not in detail
+                ):
+                    raise
+                session.rollback()
+                existing = session.scalar(
+                    select(ActiveLearningBatch)
+                    .where(ActiveLearningBatch.batch_key == batch_key)
+                    .limit(1)
+                )
+                if existing is None:
+                    raise
+                return self.status(existing.id) | {"created": False}
             for rank, case in enumerate(selected, start=1):
                 base = self._base_priority(case, cluster_frequency)
                 diversity = 1.0 / cluster_frequency[case.diversity_cluster]
@@ -975,6 +1015,7 @@ class ActiveLearningService:
                                 "metadata": case.metadata,
                             },
                             sort_keys=True,
+                            allow_nan=False,
                         ),
                     )
                 )
@@ -1120,10 +1161,10 @@ class ActiveLearningService:
     def export(self, batch_id: int, output: Path) -> Path:
         payload = self.status(batch_id)
         payload["exported_at"] = datetime.now(UTC).isoformat()
-        output.parent.mkdir(parents=True, exist_ok=True)
-        output.write_text(
-            json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
-            encoding="utf-8",
+        write_text_atomically(
+            output,
+            json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+            temporary_prefix="active-learning-",
         )
         return output
 

@@ -21,6 +21,7 @@ from runway.intelligence.agent_harness import (
     AgentInputEnvelope,
     AgentOutputEnvelope,
     AgentPipelineStep,
+    AgentRunConflictError,
     AgentStepResult,
     CapabilitySpec,
     IntelligenceAgentHarness,
@@ -242,6 +243,18 @@ async def test_agent_harness_timeout_and_capability_registry_fail_closed(
         assert timed_out is not None
         assert timed_out.status == "failed"
         timed_out_id = timed_out.id
+    with pytest.raises(AgentRunConflictError, match="allow_retry_failed"):
+        await harness.execute(
+            channel_id=channel_id,
+            capability="caption_verification",
+            provider="mock",
+            model="fixture",
+            prompt_version="fixture-v1",
+            input_value=AgentInputEnvelope(payload={"caption": "fixture"}),
+            handler=fast,
+            budget=budget,
+            run_key="fixture-timeout-retry",
+        )
     retry_id, retry_output = await harness.execute(
         channel_id=channel_id,
         capability="caption_verification",
@@ -252,6 +265,7 @@ async def test_agent_harness_timeout_and_capability_registry_fail_closed(
         handler=fast,
         budget=budget,
         run_key="fixture-timeout-retry",
+        allow_retry_failed=True,
     )
     assert retry_id == timed_out_id
     assert retry_output.payload == {"late": False}
@@ -434,6 +448,20 @@ async def test_failed_deterministic_run_key_retries_without_duplicating_the_logi
             usage={"total_tokens": 1},
         )
 
+    with pytest.raises(AgentRunConflictError, match="allow_retry_failed"):
+        await harness.execute(
+            channel_id=channel_id,
+            capability="candidate_analysis",
+            provider="mock",
+            model="fixture",
+            prompt_version="fixture-v1",
+            input_value=input_value,
+            handler=succeeds_on_retry,
+            budget=budget,
+            run_key="fixture-retryable-failure",
+        )
+    assert retry_attempts == []
+
     retry_id, output = await harness.execute(
         channel_id=channel_id,
         capability="candidate_analysis",
@@ -444,6 +472,7 @@ async def test_failed_deterministic_run_key_retries_without_duplicating_the_logi
         handler=succeeds_on_retry,
         budget=budget,
         run_key="fixture-retryable-failure",
+        allow_retry_failed=True,
     )
 
     assert retry_id == failed_id
@@ -560,6 +589,19 @@ async def test_cancelled_run_is_recovered_only_after_its_lease_expires(
             usage={"total_tokens": 0},
         )
 
+    with pytest.raises(AgentRunConflictError, match="recover_stale_running"):
+        await harness.execute(
+            channel_id=channel_id,
+            capability="candidate_analysis",
+            provider="mock",
+            model="fixture",
+            prompt_version="fixture-v1",
+            input_value=input_value,
+            handler=recovered,
+            run_key="fixture-crash-stale-running",
+        )
+    assert retry_attempts == []
+
     recovered_id, _output = await harness.execute(
         channel_id=channel_id,
         capability="candidate_analysis",
@@ -569,6 +611,7 @@ async def test_cancelled_run_is_recovered_only_after_its_lease_expires(
         input_value=input_value,
         handler=recovered,
         run_key="fixture-crash-stale-running",
+        recover_stale_running=True,
     )
 
     assert recovered_id == crashed_id
@@ -704,6 +747,7 @@ async def test_lease_expiry_clock_boundary_is_explicit(
         input_value=input_value,
         handler=success,
         run_key="fixture-lease-expired-at-now",
+        recover_stale_running=True,
     )
     assert recovered_id == expired_id
 
@@ -722,6 +766,7 @@ async def test_lease_expiry_clock_boundary_is_explicit(
         input_value=input_value,
         handler=success,
         run_key="fixture-lease-legacy-absent",
+        recover_stale_running=True,
     )
     assert legacy_recovered_id == legacy_id
 
@@ -808,6 +853,7 @@ async def test_out_of_order_zombie_completion_cannot_overwrite_recovered_run(
         input_value=input_value,
         handler=recovered,
         run_key="fixture-out-of-order-completion",
+        recover_stale_running=True,
     )
     assert recovered_output.payload == {"winner": "retry"}
 
@@ -1005,6 +1051,7 @@ async def test_failed_pipeline_retry_preserves_partial_history_and_step_attempt_
         risk_route="easy",
         budget=budget,
         run_key="fixture-pipeline-partial-retry",
+        allow_retry_failed=True,
     )
 
     assert retry_id == failed_id
@@ -1091,7 +1138,10 @@ async def test_cancelled_pipeline_recovers_stale_running_step_with_monotonic_att
         crashed_id = crashed.id
         crashed.lease_expires_at = datetime.now(UTC) - timedelta(seconds=0.001)
 
-    recovered_id, outputs = await harness.execute_pipeline(**kwargs)
+    recovered_id, outputs = await harness.execute_pipeline(
+        **kwargs,
+        recover_stale_running=True,
+    )
     assert recovered_id == crashed_id
     assert outputs["caption_verification"].payload["verified"] is True
     detail = harness.inspect(crashed_id)
