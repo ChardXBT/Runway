@@ -271,10 +271,11 @@ class SyncService:
             provider = self.registry.provider(Platform(self._account_platform(account_id)))
 
             token_ref_used: str | None = None
+            refresh_sensitive = self._account_sensitive_values(account_id)
             try:
                 token, token_ref_used = self._ensure_fresh_with_ref(account_id)
             except AuthorizationExpired as exc:
-                detail = safe_error_summary(exc)
+                detail = safe_error_summary(exc, sensitive_values=refresh_sensitive)
                 self._finish_account_needs_reauth(
                     account_id,
                     detail,
@@ -304,7 +305,7 @@ class SyncService:
                     steps=steps,
                     items_fetched=items_fetched,
                     quota_units=quota_units,
-                    error_summary=safe_error_summary(exc),
+                    error_summary=safe_error_summary(exc, sensitive_values=refresh_sensitive),
                 )
                 return
 
@@ -410,7 +411,9 @@ class SyncService:
                     steps=steps,
                     items_fetched=items_fetched,
                     quota_units=quota_units,
-                    error_summary=safe_error_summary(exc),
+                    error_summary=safe_error_summary(
+                        exc, sensitive_values=self._account_sensitive_values(account_id)
+                    ),
                 )
             except Exception:  # noqa: BLE001
                 logger.exception("could not record failure for sync run %s", run_id)
@@ -425,6 +428,24 @@ class SyncService:
                 raise SyncAccountMissing(f"account {account_id} does not exist")
             platform = account.platform
         return self.registry.fresh_account_token_with_ref(Platform(platform), account_id)
+
+    def _account_sensitive_values(self, account_id: int) -> list[str] | None:
+        with self.database.session() as session:
+            account = session.get(ConnectedAccount, account_id)
+            token_ref = (
+                str(account.token_ref) if account is not None and account.token_ref else None
+            )
+        if token_ref is None:
+            return None
+        try:
+            token = self.registry.token_store.load(token_ref)
+        except Exception:  # noqa: BLE001
+            # Best-effort lookup for redaction only. A store failure must not
+            # prevent the run from recording its original error.
+            return None
+        if token is None:
+            return None
+        return token_sensitive_values(token)
 
     def _account_platform(self, account_id: int) -> str:
         with self.database.session() as session:

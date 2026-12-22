@@ -17,6 +17,7 @@ from runway.platforms.instagram import InstagramProvider
 from runway.platforms.mock import MockPlatformProvider
 from runway.platforms.registry import ProviderRegistry
 from runway.platforms.sync import SyncService
+from runway.platforms.tiktok import TikTokProvider
 from runway.platforms.youtube import YouTubeProvider
 
 FAKE_ACCESS = "fake-access-token-9f8e7d6c5b"
@@ -243,6 +244,121 @@ def test_instagram_long_lived_exchange_error_redacts_encoded_query_token(tmp_pat
     assert special_access not in captured.value.detail
     assert encoded_access not in captured.value.detail
     assert lower_escape_access not in captured.value.detail
+
+
+def test_tiktok_provider_error_never_carries_exact_bearer_token(tmp_path: Path) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            400,
+            json={
+                "error": {
+                    "code": "invalid_params",
+                    "message": f"debug echo: token {FAKE_ACCESS} was rejected",
+                }
+            },
+        )
+
+    client = httpx.Client(transport=httpx.MockTransport(handler), timeout=20.0)
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        tiktok_client_key="tt-key",
+        tiktok_client_secret="tt-secret",
+    )
+    provider = TikTokProvider(settings, client)
+
+    with pytest.raises(ProviderError) as captured:
+        provider.fetch_identity(TokenSet(access_token=FAKE_ACCESS))
+
+    assert FAKE_ACCESS not in captured.value.detail
+    assert "[redacted]" in captured.value.detail
+
+
+def test_tiktok_refresh_error_redacts_form_refresh_token_and_client_secret(
+    tmp_path: Path,
+) -> None:
+    client_secret = "fake-tiktok-client-secret-12345"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            400,
+            json={
+                "error": {
+                    "code": "invalid_grant",
+                    "message": f"echo {FAKE_REFRESH} and {client_secret}",
+                }
+            },
+        )
+
+    client = httpx.Client(transport=httpx.MockTransport(handler), timeout=20.0)
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        tiktok_client_key="tt-key",
+        tiktok_client_secret=client_secret,
+    )
+    provider = TikTokProvider(settings, client)
+    token = TokenSet(access_token=FAKE_ACCESS, refresh_token=FAKE_REFRESH)
+
+    with pytest.raises(ProviderError) as captured:
+        provider.refresh(token)
+
+    assert FAKE_REFRESH not in captured.value.detail
+    assert client_secret not in captured.value.detail
+
+
+def test_sync_refresh_failure_records_redacted_error_in_durable_state(tmp_path: Path) -> None:
+    """A token-refresh failure echoing exact credential material must persist
+    only redacted text into the sync run summary and account last_error."""
+
+    from datetime import UTC, datetime, timedelta
+
+    settings = Settings(data_dir=tmp_path / "data", platform_provider="mock")
+    database = initialize_database(settings)
+    registry = ProviderRegistry(database, settings)
+    registry.ensure_mock_accounts()
+    service = SyncService(database, settings, registry)
+
+    with database.session() as session:
+        from sqlalchemy import select
+
+        from runway.db.models import ConnectedAccount
+
+        account = session.scalar(
+            select(ConnectedAccount).where(ConnectedAccount.platform == "youtube")
+        )
+        assert account is not None
+        account_id = account.id
+        token_ref = account.token_ref
+    assert token_ref is not None
+    registry.token_store.store(
+        token_ref,
+        TokenSet(
+            access_token=FAKE_ACCESS,
+            refresh_token=FAKE_REFRESH,
+            expires_at=datetime.now(UTC) - timedelta(minutes=1),
+        ),
+    )
+
+    class EchoingRefresh(MockPlatformProvider):
+        def refresh(self, token):
+            raise ProviderError(f"refresh echo {token.access_token} {token.refresh_token}")
+
+    registry.set_provider(Platform.youtube, EchoingRefresh(Platform.youtube, settings))
+
+    run = service.run(account_id)
+
+    assert run.status == "failed"
+    rendered = (run.error_summary or "") + (run.steps_json or "")
+    assert FAKE_ACCESS not in rendered
+    assert FAKE_REFRESH not in rendered
+    with database.session() as session:
+        from runway.db.models import ConnectedAccount
+
+        account = session.get(ConnectedAccount, account_id)
+        assert account is not None
+        if account.last_error:
+            assert FAKE_ACCESS not in account.last_error
+            assert FAKE_REFRESH not in account.last_error
+    database.engine.dispose()
 
 
 def test_youtube_refresh_error_redacts_form_refresh_token_and_client_secret(
