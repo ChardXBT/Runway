@@ -21,10 +21,12 @@ from runway.db.models import (
 from runway.platforms.base import (
     AuthorizationExpired,
     ProviderError,
+    TokenSet,
     iso_utc,
     redact_payload,
     request_may_have_been_delivered,
     safe_error_summary,
+    token_sensitive_values,
 )
 from runway.platforms.capabilities import (
     Capability,
@@ -354,12 +356,16 @@ class InboxService:
             assert record is not None
             return record
 
+        stored_sensitive: list[str] | None = None
+        if account_token_ref:
+            stored_sensitive = self._token_ref_sensitive_values(registry, account_token_ref)
+
         def _fail_before_sending(exc: BaseException) -> None:
             # Nothing reached the platform, so the action is plainly failed.
             with self.database.session() as session:
                 record = _action(session)
                 record.state = "failed"
-                record.error = safe_error_summary(exc)
+                record.error = safe_error_summary(exc, sensitive_values=stored_sensitive)
                 record.completed_at = utcnow()
 
         if not account_token_ref:
@@ -372,13 +378,19 @@ class InboxService:
             token = registry.fresh_account_token(platform, account_id)
         except AuthorizationExpired as exc:
             forbidden = InboxReplyForbidden(
-                f"account authorization expired; reconnect it ({safe_error_summary(exc)})"
+                "account authorization expired; reconnect it "
+                f"({safe_error_summary(exc, sensitive_values=stored_sensitive)})"
             )
             _fail_before_sending(forbidden)
             raise forbidden from exc
         except ProviderError as exc:
             _fail_before_sending(exc)
-            raise
+            raise ProviderError(
+                safe_error_summary(exc, sensitive_values=stored_sensitive),
+                retryable=exc.retryable,
+                status=exc.status,
+                delivery_unknown=exc.delivery_unknown,
+            ) from exc
         provider = registry.provider(platform)
 
         with self.database.session() as session:
@@ -400,10 +412,11 @@ class InboxService:
                 # not ProviderError; without this branch the action stays
                 # "attempted" forever even though it can never complete.
                 logger.exception("comment reply action %s failed", action_id)
+            sensitive = token_sensitive_values(token)
             with self.database.session() as session:
                 record = _action(session)
                 record.state = "uncertain" if uncertain else "failed"
-                record.error = safe_error_summary(exc)
+                record.error = safe_error_summary(exc, sensitive_values=sensitive)
                 record.completed_at = utcnow()
                 if uncertain:
                     uncertain_comment = session.get(CommentRecord, comment_id)
@@ -413,13 +426,23 @@ class InboxService:
                 logger.warning(
                     "comment reply action %s outcome unknown: %s",
                     action_id,
-                    safe_error_summary(exc),
+                    safe_error_summary(exc, sensitive_values=sensitive),
                 )
                 raise ProviderError(
                     "The reply may have been posted before the connection failed. "
                     "Check the comment on the platform before replying again.",
                     retryable=False,
                     delivery_unknown=True,
+                ) from exc
+            if isinstance(exc, ProviderError):
+                # The API layer reads detail verbatim into the response; the
+                # service exit point sanitizes uniformly so exact token material
+                # echoed by mock or real providers never leaves with the response.
+                raise ProviderError(
+                    safe_error_summary(exc, sensitive_values=sensitive),
+                    retryable=exc.retryable,
+                    status=exc.status,
+                    delivery_unknown=exc.delivery_unknown,
                 ) from exc
             raise
         with self.database.session() as session:
@@ -448,3 +471,15 @@ class InboxService:
                 "verified": result.verified,
                 "detail": result.detail,
             }
+
+    @staticmethod
+    def _token_ref_sensitive_values(registry: ProviderRegistry, token_ref: str) -> list[str] | None:
+        try:
+            stored: TokenSet | None = registry.token_store.load(token_ref)
+        except Exception:  # noqa: BLE001
+            # Best-effort lookup for redaction only. A store failure must not
+            # hide the original reply error.
+            return None
+        if stored is None:
+            return None
+        return token_sensitive_values(stored)
