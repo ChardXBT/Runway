@@ -398,6 +398,7 @@ function DraftCard({
     try {
       const response = await fetch(`${API_URL}/api/drafts/${draft.id}`, {
         method: "DELETE",
+        signal: AbortSignal.timeout(15_000),
       });
       if (!response.ok) throw new Error("archive failed");
       onArchived(draft.id);

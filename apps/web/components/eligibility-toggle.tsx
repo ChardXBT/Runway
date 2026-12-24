@@ -33,6 +33,7 @@ export function EligibilityToggle({ postId, initial }: { postId: number; initial
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ is_training_eligible: next }),
+        signal: AbortSignal.timeout(15_000),
       });
       await readApiJson(response, {
         validate: (value): value is Record<string, unknown> =>
@@ -66,6 +67,7 @@ export function EligibilityToggle({ postId, initial }: { postId: number; initial
     try {
       const response = await fetch(`${API_URL}/api/catalog/${postId}`, {
         cache: "no-store",
+        signal: AbortSignal.timeout(15_000),
       });
       const saved = await readApiJson(response, {
         validate: (value): value is Record<string, unknown> =>
