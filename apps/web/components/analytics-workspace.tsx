@@ -210,7 +210,7 @@ export function AnalyticsWorkspace({
     try {
       const start = await fetch(
         `${API_URL}/api/platforms/accounts/${account.id}/sync`,
-        { method: "POST" },
+        { method: "POST", signal: AbortSignal.timeout(30_000) },
       );
       // The start endpoint answers 202 with only the new run's id; its
       // progress is read from the sync-run endpoint below.
@@ -229,7 +229,7 @@ export function AnalyticsWorkspace({
         if (poll.cancelled) return;
         const check = await fetch(
           `${API_URL}/api/platforms/sync-runs/${runId}`,
-          { cache: "no-store" },
+          { cache: "no-store", signal: AbortSignal.timeout(15_000) },
         );
         const updated = await readApiJson(check, {
           validate: isSyncRunView,
