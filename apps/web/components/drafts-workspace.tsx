@@ -221,6 +221,7 @@ function NewDraftForm({
           scheduled_for: localInputToIso(scheduledFor),
           targets,
         }),
+        signal: AbortSignal.timeout(15_000),
       });
       const draft = await readApiJson(response, {
         validate: isDraft,
@@ -377,6 +378,7 @@ function DraftCard({
           scheduled_for: localInputToIso(scheduledFor),
           clear_schedule: scheduledFor === "",
         }),
+        signal: AbortSignal.timeout(15_000),
       });
       const updated = await readApiJson(response, {
         validate: isDraft,

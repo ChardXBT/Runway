@@ -165,6 +165,7 @@ function AnnotationEditorRecord({ postId }: { postId: number }) {
           fields,
           review_note: "Reviewed in the local catalogue annotation editor.",
         }),
+        signal: AbortSignal.timeout(15_000),
       });
       const saved = await readApiJson(response, {
         validate: isAnnotation,
