@@ -86,7 +86,10 @@ class SettingsService:
         for key in ("duplicate_window_days",):
             if key in fields and int(fields[key]) < 1:
                 raise ValueError(f"{key} must be positive")
-        with self.database.session() as session:
+        # BEGIN IMMEDIATE makes the active-Lineup check and settings write one
+        # serializable unit with approval, which reads the same configuration
+        # inside its own immediate scheduling transaction.
+        with self.database.immediate_session() as session:
             channel = get_channel(session, self.settings.channel_handle)
             requested_timezone = str(fields.get("timezone", channel.timezone))
             if requested_timezone != channel.timezone:

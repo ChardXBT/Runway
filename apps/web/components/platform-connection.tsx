@@ -68,6 +68,7 @@ export function PlatformConnection({
     try {
       const response = await fetch(`${API_URL}/api/publisher/session/validate`, {
         method: "POST",
+        signal: AbortSignal.timeout(30_000),
       });
       const payload = await readApiJson(response, {
         validate: isPublisherConnectionStatus,
@@ -107,6 +108,7 @@ export function PlatformConnection({
     try {
       const response = await fetch(`${API_URL}/api/publisher/queue/resume`, {
         method: "POST",
+        signal: AbortSignal.timeout(15_000),
       });
       const payload = await readApiJson(response, {
         validate: isPublisherQueueStatus,

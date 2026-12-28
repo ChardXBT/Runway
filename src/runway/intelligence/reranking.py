@@ -307,7 +307,8 @@ class JointMultimodalReranker:
                 ):
                     best = row
                     best_utility = utility
-            assert best is not None
+            if best is None:
+                raise RuntimeError("slate optimization could not select a candidate")
             selected.append(best)
             remaining.remove(best)
         return [row.id for row in selected]

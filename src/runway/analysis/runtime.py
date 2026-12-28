@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -36,6 +37,10 @@ from runway.config import Settings
 _SECRET_ENVIRONMENT_NAME = re.compile(
     r"KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|COOKIE", re.IGNORECASE
 )
+# Interactive Codex sign-in normally finishes within a few minutes of browser use.
+# Ten minutes leaves human margin while preventing a wedged CLI child from hanging forever.
+_CODEX_INTERACTIVE_LOGIN_TIMEOUT_SECONDS = 10 * 60
+_CODEX_INTERACTIVE_LOGIN_TIMEOUT_EXIT_CODE = 124
 
 
 def _mock_subject_label(value: str) -> str:
@@ -809,12 +814,22 @@ class CodexAgentRuntime:
         return detail
 
     def login_interactive(self) -> int:
-        result = subprocess.run(
-            [*self.command_prefix, "login"],
-            cwd=self.settings.project_root,
-            env=self._safe_environment(),
-            check=False,
-        )
+        try:
+            result = subprocess.run(
+                [*self.command_prefix, "login"],
+                cwd=self.settings.project_root,
+                env=self._safe_environment(),
+                check=False,
+                timeout=_CODEX_INTERACTIVE_LOGIN_TIMEOUT_SECONDS,
+            )
+        except subprocess.TimeoutExpired:
+            print(
+                "Codex login exceeded the "
+                f"{_CODEX_INTERACTIVE_LOGIN_TIMEOUT_SECONDS}-second timeout; "
+                "the sign-in process was stopped. Run `runway agent login` again.",
+                file=sys.stderr,
+            )
+            return _CODEX_INTERACTIVE_LOGIN_TIMEOUT_EXIT_CODE
         return result.returncode
 
     def version(self) -> str:

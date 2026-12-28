@@ -33,9 +33,28 @@ const settings: Settings = {
   blocked_sources: [],
 };
 
+function neverResolvingFetch(_url: string, options: RequestInit) {
+  return new Promise<Response>((_resolve, reject) => {
+    options.signal?.addEventListener("abort", () => {
+      reject(
+        options.signal?.reason ??
+          new DOMException("The operation timed out.", "TimeoutError"),
+      );
+    });
+  });
+}
+
+function mockShortAbortTimeout() {
+  const timeout = AbortSignal.timeout.bind(AbortSignal);
+  return vi
+    .spyOn(AbortSignal, "timeout")
+    .mockImplementation((ms) => timeout(Math.min(ms, 5)));
+}
+
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
 });
 
 describe("SettingsForm", () => {
@@ -98,6 +117,61 @@ describe("SettingsForm", () => {
         duplicate_window_days: 180,
       },
     });
+  });
+
+  it("times out a stalled save and preserves entries for reconciliation", async () => {
+    const deadline = mockShortAbortTimeout();
+    const fetchMock = vi.fn().mockImplementation(neverResolvingFetch);
+    vi.stubGlobal("fetch", fetchMock);
+    render(<SettingsForm initial={settings} />);
+
+    fireEvent.change(screen.getByLabelText("Default post time"), {
+      target: { value: "11:30" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save settings" }));
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(deadline).toHaveBeenCalledWith(15_000);
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "save timed out",
+    );
+    expect(fetchMock.mock.calls[0][1].signal.aborted).toBe(true);
+    expect(screen.getByLabelText("Default post time")).toHaveValue("11:30");
+    expect(screen.getByRole("button", { name: "Save settings" })).toBeDisabled();
+    expect(
+      screen.getByRole("button", { name: "Check saved state" }),
+    ).toBeEnabled();
+  });
+
+  it("times out a stalled saved-state check and leaves it retryable", async () => {
+    const deadline = mockShortAbortTimeout();
+    const fetchMock = vi
+      .fn()
+      .mockRejectedValueOnce(new TypeError("Failed to fetch"))
+      .mockImplementation(neverResolvingFetch);
+    vi.stubGlobal("fetch", fetchMock);
+    render(<SettingsForm initial={settings} />);
+
+    fireEvent.change(screen.getByLabelText("Duplicate window"), {
+      target: { value: "240" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save settings" }));
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Check saved state" }),
+    );
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(deadline).toHaveBeenNthCalledWith(1, 15_000);
+    expect(deadline).toHaveBeenNthCalledWith(2, 15_000);
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "settings check timed out",
+    );
+    expect(fetchMock.mock.calls[1][1].signal.aborted).toBe(true);
+    expect(screen.getByLabelText("Duplicate window")).toHaveValue(240);
+    expect(screen.getByRole("button", { name: "Save settings" })).toBeDisabled();
+    expect(
+      screen.getByRole("button", { name: "Check saved state" }),
+    ).toBeEnabled();
   });
 
   it("does not show success for a malformed response and keeps every entry", async () => {

@@ -127,4 +127,21 @@ describe("AssistedPublishingWorkspace", () => {
     );
     expect(screen.queryByText("Open YouTube Studio ↗")).not.toBeInTheDocument();
   });
+
+  it("passes an AbortSignal timeout when downloading an image and shows failure state on TimeoutError", async () => {
+    const fetchMock = vi.fn((_input: RequestInfo | URL, init?: RequestInit) => {
+      expect(init?.signal).toBeInstanceOf(AbortSignal);
+      return Promise.reject(new DOMException("The operation timed out.", "TimeoutError"));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<AssistedPublishingWorkspace workspace={workspace} onClose={vi.fn()} />);
+    fireEvent.click(screen.getByRole("button", { name: "Download exact image" }));
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /Download failed/i })).toBeInTheDocument();
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    vi.unstubAllGlobals();
+  });
 });

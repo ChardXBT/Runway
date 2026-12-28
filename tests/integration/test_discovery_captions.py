@@ -2,6 +2,7 @@ import json
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from sqlalchemy import select
 
 from runway.analysis.schemas import SearchPlan, SearchQueryFamily
 from runway.analysis.service import AnalysisService
@@ -10,8 +11,14 @@ from runway.captions.visual_consensus import candidate_analysis_from_mapping
 from runway.capture.service import CaptureService
 from runway.config import Settings
 from runway.db.base import Database
-from runway.db.job_leases import finish_owned_run, lease_claim_fields, new_owner_token
-from runway.db.models import SearchRun
+from runway.db.job_leases import (
+    LeaseLost,
+    complete_stale_run,
+    finish_owned_run,
+    lease_claim_fields,
+    new_owner_token,
+)
+from runway.db.models import CandidateImage, SearchRun
 from runway.db.repositories import get_channel
 from runway.discovery.providers import (
     BrowserSearchProvider,
@@ -481,6 +488,66 @@ async def test_discovery_normal_entrypoint_closes_crashed_lease_and_completes_ow
         assert current_run.owner_token
         assert current_run.heartbeat_at is not None
         assert current_run.lease_expires_at is not None
+
+
+@pytest.mark.asyncio
+async def test_discovery_candidate_rows_cannot_commit_after_stale_recovery(
+    database: Database,
+    settings: Settings,
+) -> None:
+    now = datetime.now(UTC)
+    owner = new_owner_token()
+    lease = lease_claim_fields(owner, lease_duration=timedelta(minutes=5), now=now)
+    with database.session() as session:
+        channel_id = get_channel(session, settings.channel_handle).id
+        run = SearchRun(
+            channel_id=channel_id,
+            style_profile_id=None,
+            query_plan_json="{}",
+            provider="fixture",
+            status="running",
+            started_at=now,
+            owner_token=owner,
+            heartbeat_at=lease["heartbeat_at"],
+            lease_expires_at=lease["lease_expires_at"],
+            lease_version=lease["lease_version"],
+        )
+        session.add(run)
+        session.flush()
+        run_id = run.id
+    with database.session() as session:
+        assert complete_stale_run(
+            session,
+            SearchRun,
+            run_id,
+            owner_token=owner,
+            lease_version=lease["lease_version"],
+            values={"status": "failed", "completed_at": datetime.now(UTC)},
+        )
+
+    with pytest.raises(LeaseLost):
+        await DiscoveryService(database, settings)._process_result(
+            run_id,
+            owner,
+            ImageSearchResult(
+                search_query="synthetic fixture",
+                result_rank=1,
+                source_page_url="https://fixture.local/gallery/candidate-01",
+                direct_image_url="fixture://candidate-01",
+                source_domain="fixture.local",
+                original_width=720,
+                original_height=540,
+                rights_status="creator_owned",
+                provider_metadata={"fixture": True},
+            ),
+            [],
+        )
+
+    with database.session() as session:
+        assert (
+            session.scalar(select(CandidateImage).where(CandidateImage.search_run_id == run_id))
+            is None
+        )
 
 
 def test_recent_search_queries_are_newest_first_deduplicated_and_bounded(

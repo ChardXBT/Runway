@@ -139,6 +139,7 @@ export function ReviewWorkspace({
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ target: 1, live_discovery: true }),
+      signal: AbortSignal.timeout(30_000),
     });
     const payload = await parseResponse(response);
     applyEditorialStatus(payload);
@@ -184,6 +185,7 @@ export function ReviewWorkspace({
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ target: 5, live_discovery: false }),
+        signal: AbortSignal.timeout(30_000),
       });
       await parseResponse(response);
     } catch {
@@ -352,7 +354,7 @@ export function ReviewWorkspace({
     try {
       const response = await fetch(
         `${API_URL}/api/proposals/${proposal.id}/regenerate`,
-        { method: "POST" },
+        { method: "POST", signal: AbortSignal.timeout(30_000) },
       );
       const refreshed = await parseProposalResponse(response);
       showProposal(refreshed);

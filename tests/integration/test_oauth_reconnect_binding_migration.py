@@ -31,7 +31,7 @@ def _seed_pre_0016_chain_schema(database_url: str, config: Config) -> None:
     engine.dispose()
 
 
-def test_0018_adds_and_rolls_back_reconnect_account_binding(tmp_path: Path) -> None:
+def test_0019_adds_and_rolls_back_reconnect_account_binding(tmp_path: Path) -> None:
     settings = Settings(data_dir=tmp_path / "migration-data")
     settings.database_path.parent.mkdir(parents=True, exist_ok=True)
     config = _config(settings)
@@ -49,7 +49,7 @@ def test_0018_adds_and_rolls_back_reconnect_account_binding(tmp_path: Path) -> N
         assert row.consumed_at is not None
         assert (
             connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-            == "0018_oauth_reconnect_binding"
+            == "0019_oauth_reconnect_binding"
         )
     engine.dispose()
 

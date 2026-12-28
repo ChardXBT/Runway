@@ -47,6 +47,7 @@ from runway.db.models import (
     utcnow,
 )
 from runway.db.repositories import audit, get_channel
+from runway.intelligence.atomic_export import write_text_atomically
 from runway.intelligence.content_modes import ChannelContentModeService
 from runway.intelligence.policies import ChannelPolicyService
 from runway.media.service import cosine_similarity, ensure_fixture_images, inspect_image
@@ -1240,9 +1241,10 @@ class StyleProfileService:
 
     def _write_profile_reports(self, version: int, profile: dict[str, Any]) -> None:
         reports = self.settings.resolved_data_dir / "reports"
-        reports.mkdir(parents=True, exist_ok=True)
-        (reports / f"style-profile-v{version}.json").write_text(
-            json.dumps(profile, indent=2, sort_keys=True), encoding="utf-8"
+        write_text_atomically(
+            reports / f"style-profile-v{version}.json",
+            json.dumps(profile, indent=2, sort_keys=True),
+            temporary_prefix="style-profile-json-",
         )
         stats = profile["caption_statistics"]
         policy = profile.get("explicit_channel_policy")
@@ -1266,14 +1268,18 @@ class StyleProfileService:
             "",
             "This is a reproducible retrieval/style profile, not model-weight fine-tuning.",
         ]
-        (reports / f"style-profile-v{version}.md").write_text(
-            "\n".join(lines) + "\n", encoding="utf-8"
+        write_text_atomically(
+            reports / f"style-profile-v{version}.md",
+            "\n".join(lines) + "\n",
+            temporary_prefix="style-profile-markdown-",
         )
 
     def _write_evaluation(self, report: dict[str, Any]) -> None:
         reports = self.settings.resolved_data_dir / "reports"
-        (reports / "profile-evaluation.json").write_text(
-            json.dumps(report, indent=2, sort_keys=True), encoding="utf-8"
+        write_text_atomically(
+            reports / "profile-evaluation.json",
+            json.dumps(report, indent=2, sort_keys=True),
+            temporary_prefix="profile-evaluation-json-",
         )
         lines = [
             f"# Style profile v{report['profile_version']} current intelligence evaluation",
@@ -1299,4 +1305,8 @@ class StyleProfileService:
             "",
             *[f"- {item}" for item in report["limitations"]],
         ]
-        (reports / "profile-evaluation.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        write_text_atomically(
+            reports / "profile-evaluation.md",
+            "\n".join(lines) + "\n",
+            temporary_prefix="profile-evaluation-markdown-",
+        )

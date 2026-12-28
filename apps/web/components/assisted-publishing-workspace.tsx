@@ -74,7 +74,7 @@ export function AssistedPublishingWorkspace({
   async function downloadImage() {
     setDownloadState("Downloading…");
     try {
-      const response = await fetch(imageUrl, { cache: "no-store" });
+      const response = await fetch(imageUrl, { cache: "no-store", signal: AbortSignal.timeout(30_000) });
       if (!response.ok) throw new Error("image download failed");
       const blob = await response.blob();
       const objectUrl = URL.createObjectURL(blob);

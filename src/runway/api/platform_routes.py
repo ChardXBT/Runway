@@ -23,10 +23,12 @@ from runway.db.models import (
     SyncRun,
     utcnow,
 )
+from runway.platforms.account_metadata import metadata_dict
 from runway.platforms.base import (
     ProviderError,
     TokenSet,
     iso_utc,
+    safe_error_summary,
 )
 from runway.platforms.capabilities import (
     YOUTUBE_ENGAGE_SCOPE,
@@ -37,7 +39,7 @@ from runway.platforms.capabilities import (
 )
 from runway.platforms.content import ContentService
 from runway.platforms.drafts import DraftService, DuplicateDraftTarget
-from runway.platforms.inbox import InboxReplyForbidden, InboxService
+from runway.platforms.inbox import InboxReplyConflict, InboxReplyForbidden, InboxService
 from runway.platforms.instagram import InstagramProvider
 from runway.platforms.oauth import OAuthStateError, OAuthStateService
 from runway.platforms.overview import OverviewService, account_freshness, metric_window_start
@@ -77,13 +79,7 @@ class OAuthAccountMismatch(Exception):
 
 
 def _metadata_dict(raw: str | None) -> dict[str, object]:
-    try:
-        value = json.loads(raw or "{}")
-    except (TypeError, json.JSONDecodeError):
-        return {}
-    if not isinstance(value, dict):
-        return {}
-    return {str(key): item for key, item in value.items()}
+    return metadata_dict(raw)
 
 
 def _recorded_disconnect_outcome(metadata: dict[str, object]) -> tuple[str, bool] | None:
@@ -130,7 +126,7 @@ class GroupAssignRequest(BaseModel):
 
 
 class InboxStatusRequest(BaseModel):
-    status: Literal["new", "read", "answered", "escalated", "ignored"]
+    status: Literal["new", "read", "answered", "escalated", "ignored", "needs_verification"]
 
 
 class DraftTextRequest(BaseModel):
@@ -529,7 +525,7 @@ def build_platform_router(database: Database, settings: Settings) -> APIRouter:
                 logger.warning("oauth token persistence failed for %s", platform, exc_info=True)
                 return fail("token_storage_failed")
         except ProviderError as exc:
-            logger.warning("oauth callback failed for %s: %s", platform, exc.detail)
+            logger.warning("oauth callback failed for %s: %s", platform, safe_error_summary(exc))
             return fail("exchange_failed")
         except Exception:  # noqa: BLE001
             logger.exception("oauth callback failed for %s", platform)
@@ -551,7 +547,10 @@ def build_platform_router(database: Database, settings: Settings) -> APIRouter:
         try:
             provider.fetch_identity(token)
         except ProviderError as exc:
-            raise HTTPException(status_code=400, detail=exc.detail) from exc
+            raise HTTPException(
+                status_code=400,
+                detail=safe_error_summary(exc, sensitive_values=[payload.access_token]),
+            ) from exc
         if token.expires_at is None and isinstance(provider, InstagramProvider):
             with contextlib.suppress(ProviderError):
                 token = provider.exchange_long_lived(token)
@@ -1013,8 +1012,10 @@ def build_platform_router(database: Database, settings: Settings) -> APIRouter:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except InboxReplyForbidden as exc:
             raise HTTPException(status_code=403, detail=exc.detail) from exc
+        except InboxReplyConflict as exc:
+            raise HTTPException(status_code=409, detail=exc.detail) from exc
         except ProviderError as exc:
-            raise HTTPException(status_code=502, detail=exc.detail) from exc
+            raise HTTPException(status_code=502, detail=safe_error_summary(exc)) from exc
 
     @router.get("/drafts")
     def drafts_list(status: str | None = None) -> list[dict[str, object]]:

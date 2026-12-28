@@ -27,6 +27,26 @@ afterEach(() => {
 });
 
 describe("backstage components", () => {
+
+  it("does not carry a previous post's form into a newly selected post", async () => {
+    const nextAnnotation = {
+      ...annotation,
+      effective: { ...annotation.effective, scene_description: "A different post." },
+    };
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce({ ok: true, json: async () => annotation })
+      .mockResolvedValueOnce({ ok: true, json: async () => nextAnnotation });
+    vi.stubGlobal("fetch", fetchMock);
+    const view = render(<AnnotationEditor postId={20} />);
+    const previousScene = await screen.findByLabelText("Scene description");
+    fireEvent.change(previousScene, { target: { value: "Unsaved old post draft" } });
+
+    view.rerender(<AnnotationEditor postId={21} />);
+    expect(screen.queryByLabelText("Scene description")).not.toBeInTheDocument();
+    expect(await screen.findByLabelText("Scene description")).toHaveValue("A different post.");
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
   it("locks duplicate annotation saves and confirms only validated data", async () => {
     let resolveSave!: (value: unknown) => void;
     const pendingSave = new Promise((resolve) => {
@@ -164,6 +184,71 @@ describe("backstage components", () => {
     );
     expect(scene).toHaveValue("A preserved correction.");
     expect(screen.getByRole("button", { name: "Save review" })).toBeEnabled();
+  });
+
+  it("verifies an ambiguous annotation save when the stored value matches", async () => {
+    const corrected = {
+      ...annotation,
+      review_status: "reviewed",
+      effective: {
+        ...annotation.effective,
+        scene_description: "A preserved correction.",
+      },
+    };
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce({ ok: true, json: async () => annotation })
+      .mockRejectedValueOnce(new TypeError("Failed to fetch"))
+      .mockResolvedValueOnce({ ok: true, json: async () => corrected });
+    vi.stubGlobal("fetch", fetchMock);
+    render(<AnnotationEditor postId={14} />);
+
+    const scene = await screen.findByLabelText("Scene description");
+    fireEvent.change(scene, { target: { value: "A preserved correction." } });
+    fireEvent.click(screen.getByRole("button", { name: "Save review" }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "response could not be verified",
+    );
+    expect(JSON.parse(fetchMock.mock.calls[1][1].body)).toEqual({
+      fields: {
+        franchise: "The Simpsons",
+        characters: ["Homer"],
+        scene_description: "A preserved correction.",
+        composition: "close-up",
+        tone: "excited",
+      },
+      review_note: "Reviewed in the local catalogue annotation editor.",
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Check saved state" }));
+
+    expect(
+      await screen.findByText("Save verified. The reviewed annotation is stored."),
+    ).toBeInTheDocument();
+    expect(scene).toHaveValue("A preserved correction.");
+    expect(screen.getByRole("button", { name: "Save review" })).toBeEnabled();
+    expect(
+      screen.queryByRole("button", { name: "Check saved state" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("reports an annotation load failure without presenting an editor", async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: false,
+      status: 404,
+      json: async () => ({ detail: "Annotation is missing." }),
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<AnnotationEditor postId={15} />);
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Annotation is missing.",
+    );
+    expect(
+      screen.queryByRole("button", { name: "Save review" }),
+    ).not.toBeInTheDocument();
   });
 
   it("reconciles eligibility after an ambiguous response", async () => {

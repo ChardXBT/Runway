@@ -9,6 +9,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from runway.config import Settings
+from runway.intelligence.atomic_export import write_text_atomically
 from runway.intelligence.embeddings import (
     DeterministicImageEmbeddingProvider,
     DeterministicMultimodalEmbeddingProvider,
@@ -365,10 +366,10 @@ class NeuralChallengerEvaluator:
 
     @staticmethod
     def write_report(report: dict[str, object], destination: Path) -> Path:
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        destination.write_text(
+        write_text_atomically(
+            destination,
             json.dumps(report, indent=2, sort_keys=True, default=str) + "\n",
-            encoding="utf-8",
+            temporary_prefix="neural-challenger-report-",
         )
         return destination
 

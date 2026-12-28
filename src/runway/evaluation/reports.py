@@ -4,8 +4,24 @@ import json
 from pathlib import Path
 from typing import Any
 
+from runway.intelligence.atomic_export import write_text_atomically
+
 
 def write_json(path: Path, payload: object) -> Path:
+    write_text_atomically(
+        path,
+        json.dumps(payload, indent=2, sort_keys=True, default=str) + "\n",
+        temporary_prefix="runway-report-",
+    )
+    return path
+
+
+def write_holdout_marker(path: Path, payload: object) -> Path:
+    """Preserve marker visibility even if writing its audit details fails.
+
+    Existing holdout gates use presence, not valid JSON, to reject another run.
+    This preserves that publication behavior, not a cross-process claim.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(
         json.dumps(payload, indent=2, sort_keys=True, default=str) + "\n",
@@ -31,6 +47,9 @@ def write_markdown(path: Path, title: str, payload: dict[str, Any]) -> Path:
             )
         else:
             lines.extend([f"- **{label}:** {value}", ""])
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
+    write_text_atomically(
+        path,
+        "\n".join(lines).rstrip() + "\n",
+        temporary_prefix="runway-report-",
+    )
     return path

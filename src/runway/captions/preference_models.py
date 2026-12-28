@@ -358,7 +358,8 @@ class PreferenceModelService:
                     item.strength,
                 )
             )
-        assert feature_names is not None
+        if feature_names is None:
+            raise RuntimeError("preference dataset yielded no feature schema")
         train_rows = [row for row in parsed if row[0] == "train"]
         if not train_rows:
             model_id = self._persist_insufficient(

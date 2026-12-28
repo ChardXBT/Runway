@@ -10,7 +10,7 @@ from runway.db.base import Database
 from runway.db.models import CommentRecord, ConnectedAccount, PlatformAction, utcnow
 from runway.platforms.base import ProviderError, TokenSet, provider_request
 from runway.platforms.capabilities import YOUTUBE_ENGAGE_SCOPE, Platform
-from runway.platforms.inbox import InboxService
+from runway.platforms.inbox import InboxReplyConflict, InboxService
 from runway.platforms.mock import MockPlatformProvider
 from runway.platforms.registry import ProviderRegistry
 
@@ -147,6 +147,10 @@ def test_reply_transport_error_marks_action_failed(database: Database) -> None:
         assert action.state == "failed"
         assert action.error
         assert action.completed_at is not None
+        comment = session.get(CommentRecord, comment_id)
+        assert comment is not None
+        assert comment.status == "new"
+        assert comment.has_owner_reply is False
 
 
 def _reply_service(database: Database, provider_class: type[MockPlatformProvider]):
@@ -204,7 +208,8 @@ def test_reply_timeout_after_sending_is_uncertain_not_failed(database: Database,
         assert action.completed_at is not None
         comment = session.get(CommentRecord, comment_id)
         assert comment is not None
-        assert comment.status == "new"
+        assert comment.status == "needs_verification"
+        assert comment.has_owner_reply is False
 
 
 def test_reply_rejected_by_the_platform_is_still_failed(database: Database) -> None:
@@ -221,3 +226,289 @@ def test_reply_rejected_by_the_platform_is_still_failed(database: Database) -> N
         action = session.scalar(select(PlatformAction))
         assert action is not None
         assert action.state == "failed"
+        comment = session.get(CommentRecord, comment_id)
+        assert comment is not None
+        assert comment.status == "new"
+        assert comment.has_owner_reply is False
+
+
+def test_verified_reply_marks_comment_answered_and_leaves_attention_queue(
+    database: Database,
+) -> None:
+    service, comment_id = _reply_service(database, MockPlatformProvider)
+
+    result = service.reply(comment_id, "hello")
+
+    assert result["state"] == "completed"
+    assert result["verified"] is True
+    with database.session() as session:
+        comment = session.get(CommentRecord, comment_id)
+        assert comment is not None
+        assert comment.status == "answered"
+        assert comment.has_owner_reply is True
+    assert comment_id not in {
+        item["id"] for item in service.list_comments(unanswered=True)["items"]
+    }
+
+
+def test_unverified_reply_stays_visible_for_manual_verification(database: Database) -> None:
+    class UnverifiedReply(MockPlatformProvider):
+        def reply_to_comment(self, token, *, comment_external_id, text):
+            from runway.platforms.base import ReplyResult
+
+            return ReplyResult(
+                external_id="reply99",
+                verified=False,
+                detail="reply posted but not yet visible",
+            )
+
+    service, comment_id = _reply_service(database, UnverifiedReply)
+
+    result = service.reply(comment_id, "hello")
+
+    assert result["state"] == "uncertain"
+    assert result["verified"] is False
+    with database.session() as session:
+        action = session.scalar(select(PlatformAction))
+        assert action is not None
+        assert action.state == "uncertain"
+        assert action.verified_at is None
+        comment = session.get(CommentRecord, comment_id)
+        assert comment is not None
+        assert comment.status == "needs_verification"
+        assert comment.has_owner_reply is False
+    visible = service.list_comments(unanswered=True)
+    assert comment_id in {item["id"] for item in visible["items"]}
+    assert visible["counts"]["unanswered"] >= 1
+
+
+def test_unverified_completion_does_not_reopen_an_already_answered_comment(
+    database: Database,
+) -> None:
+    class OutOfOrderUnverifiedReply(MockPlatformProvider):
+        def reply_to_comment(self, token, *, comment_external_id, text):
+            from runway.platforms.base import ReplyResult
+
+            with database.session() as session:
+                comment = session.get(CommentRecord, comment_id)
+                assert comment is not None
+                comment.status = "answered"
+                comment.has_owner_reply = True
+            return ReplyResult(
+                external_id="reply99",
+                verified=False,
+                detail="reply posted but not yet visible",
+            )
+
+    service, comment_id = _reply_service(database, OutOfOrderUnverifiedReply)
+
+    result = service.reply(comment_id, "hello")
+
+    assert result["state"] == "uncertain"
+    with database.session() as session:
+        comment = session.get(CommentRecord, comment_id)
+        assert comment is not None
+        assert comment.status == "answered"
+        assert comment.has_owner_reply is True
+
+
+def test_unverified_timeout_marks_comment_for_manual_verification(database: Database) -> None:
+    class TimedOut(MockPlatformProvider):
+        def reply_to_comment(self, token, *, comment_external_id, text):
+            request = httpx.Request("POST", "https://www.googleapis.com/youtube/v3/comments")
+            raise httpx.ReadTimeout("read timed out", request=request)
+
+    service, comment_id = _reply_service(database, TimedOut)
+
+    with pytest.raises(ProviderError):
+        service.reply(comment_id, "hello")
+
+    with database.session() as session:
+        action = session.scalar(select(PlatformAction))
+        assert action is not None
+        assert action.state == "uncertain"
+        comment = session.get(CommentRecord, comment_id)
+        assert comment is not None
+        assert comment.status == "needs_verification"
+        assert comment.has_owner_reply is False
+
+
+def test_out_of_order_unverified_completion_preserves_sync_verified_owner_reply(
+    database: Database,
+) -> None:
+    class SyncVerifiedFirst(MockPlatformProvider):
+        def reply_to_comment(self, token, *, comment_external_id, text):
+            from runway.platforms.base import ReplyResult
+
+            # A concurrent sync can observe the owner reply before the original
+            # provider receipt finishes. That newer platform evidence is stronger
+            # than this duplicate, unverified completion and must not be erased.
+            with database.session() as session:
+                comment = session.get(CommentRecord, comment_id)
+                assert comment is not None
+                comment.has_owner_reply = True
+            return ReplyResult(
+                external_id="reply99",
+                verified=False,
+                detail="reply posted but not yet visible",
+            )
+
+    service, comment_id = _reply_service(database, SyncVerifiedFirst)
+
+    result = service.reply(comment_id, "hello")
+
+    assert result["state"] == "uncertain"
+    with database.session() as session:
+        comment = session.get(CommentRecord, comment_id)
+        assert comment is not None
+        assert comment.has_owner_reply is True
+        assert comment.status != "needs_verification"
+
+
+def test_unverified_reply_blocks_second_send(database: Database) -> None:
+    calls = 0
+
+    class UnverifiedOnce(MockPlatformProvider):
+        def reply_to_comment(self, token, *, comment_external_id, text):
+            nonlocal calls
+            calls += 1
+            from runway.platforms.base import ReplyResult
+
+            return ReplyResult(
+                external_id="reply99",
+                verified=False,
+                detail="reply posted but not yet visible",
+            )
+
+    service, comment_id = _reply_service(database, UnverifiedOnce)
+    first = service.reply(comment_id, "first")
+    assert first["state"] == "uncertain"
+
+    with pytest.raises(InboxReplyConflict, match="could not be verified"):
+        service.reply(comment_id, "second")
+
+    assert calls == 1
+
+
+def test_timeout_after_send_blocks_second_send(database: Database) -> None:
+    calls = 0
+
+    class TimedOutOnce(MockPlatformProvider):
+        def reply_to_comment(self, token, *, comment_external_id, text):
+            nonlocal calls
+            calls += 1
+            request = httpx.Request("POST", "https://www.googleapis.com/youtube/v3/comments")
+            raise httpx.ReadTimeout("read timed out", request=request)
+
+    service, comment_id = _reply_service(database, TimedOutOnce)
+    with pytest.raises(ProviderError):
+        service.reply(comment_id, "first")
+
+    with pytest.raises(InboxReplyConflict, match="could not be verified"):
+        service.reply(comment_id, "second")
+
+    assert calls == 1
+
+
+def test_concurrent_reply_while_in_flight_is_blocked(database: Database) -> None:
+    import threading
+
+    calls = 0
+    entered = threading.Event()
+    release = threading.Event()
+
+    class BlockingReply(MockPlatformProvider):
+        def reply_to_comment(self, token, *, comment_external_id, text):
+            nonlocal calls
+            calls += 1
+            entered.set()
+            assert release.wait(timeout=5)
+            from runway.platforms.base import ReplyResult
+
+            return ReplyResult(external_id="reply1", verified=True, detail="ok")
+
+    service, comment_id = _reply_service(database, BlockingReply)
+    outcomes: list[object] = []
+
+    def run_first() -> None:
+        outcomes.append(service.reply(comment_id, "first"))
+
+    thread = threading.Thread(target=run_first)
+    thread.start()
+    assert entered.wait(timeout=2)
+    try:
+        with pytest.raises(InboxReplyConflict, match="already in progress"):
+            service.reply(comment_id, "second")
+    finally:
+        release.set()
+        thread.join(timeout=5)
+
+    assert calls == 1
+    assert len(outcomes) == 1
+
+
+def test_definitive_rejection_allows_retry(database: Database) -> None:
+    calls = 0
+
+    class RejectThenAccept(MockPlatformProvider):
+        def reply_to_comment(self, token, *, comment_external_id, text):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise ProviderError("YouTube rejected the reply", status=400)
+            from runway.platforms.base import ReplyResult
+
+            return ReplyResult(external_id="reply2", verified=True, detail="ok")
+
+    service, comment_id = _reply_service(database, RejectThenAccept)
+    with pytest.raises(ProviderError, match="rejected"):
+        service.reply(comment_id, "bad")
+
+    retried = service.reply(comment_id, "good")
+    assert retried["state"] == "completed"
+    assert retried["verified"] is True
+    assert calls == 2
+
+
+def test_reply_endpoint_returns_409_when_unresolved_action_exists(database: Database) -> None:
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from runway.api.platform_routes import build_platform_router
+
+    settings = database.settings.model_copy(
+        update={"inbox_replies_enabled": True, "youtube_engage_scopes": True}
+    )
+    with database.session() as session:
+        account = ConnectedAccount(
+            platform="youtube",
+            external_account_id="UCx",
+            status="connected",
+            granted_scopes_json=json.dumps([YOUTUBE_ENGAGE_SCOPE]),
+            token_ref="fake-token-ref",
+        )
+        session.add(account)
+        session.flush()
+        account_id = account.id
+    comment_id = _comment(database, account_id, "c-conflict", status="needs_verification")
+    with database.session() as session:
+        session.add(
+            PlatformAction(
+                account_id=account_id,
+                action_type="comment_reply",
+                target_type="comment",
+                target_id=comment_id,
+                state="uncertain",
+                request_json=json.dumps({"text": "first"}),
+            )
+        )
+
+    app = FastAPI()
+    app.include_router(build_platform_router(database, settings))
+    client = TestClient(app)
+    response = client.post(
+        f"/api/inbox/{comment_id}/reply",
+        json={"text": "second", "confirmed": True},
+    )
+    assert response.status_code == 409
+    assert "could not be verified" in response.json()["detail"]

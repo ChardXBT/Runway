@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from collections import Counter, defaultdict
 from datetime import UTC, datetime
 from pathlib import Path
@@ -95,6 +96,17 @@ def _scrub_public_metadata_value(value: object) -> object:
     return value
 
 
+def _reject_nonfinite_json_numbers(value: object, *, path: str = "metadata") -> None:
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError(f"{path} contains a non-finite number, which is not strict JSON")
+    if isinstance(value, dict):
+        for key, item in value.items():
+            _reject_nonfinite_json_numbers(item, path=f"{path}.{key}")
+    elif isinstance(value, (list, tuple)):
+        for index, item in enumerate(value):
+            _reject_nonfinite_json_numbers(item, path=f"{path}[{index}]")
+
+
 def _json_contains_text(value: object, needle: str) -> bool:
     stack = [value]
     while stack:
@@ -180,6 +192,12 @@ class ActiveLearningCase(BaseModel):
     diversity_cluster: str = Field(min_length=1, max_length=128)
     reasons: list[str] = Field(default_factory=list, max_length=20)
     metadata: dict[str, object] = Field(default_factory=dict)
+
+    @field_validator("metadata")
+    @classmethod
+    def reject_nonfinite_metadata(cls, value: dict[str, object]) -> dict[str, object]:
+        _reject_nonfinite_json_numbers(value)
+        return value
 
 
 class BlindStudyService:
@@ -997,6 +1015,7 @@ class ActiveLearningService:
                                 "metadata": case.metadata,
                             },
                             sort_keys=True,
+                            allow_nan=False,
                         ),
                     )
                 )
@@ -1144,7 +1163,7 @@ class ActiveLearningService:
         payload["exported_at"] = datetime.now(UTC).isoformat()
         write_text_atomically(
             output,
-            json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
+            json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
             temporary_prefix="active-learning-",
         )
         return output

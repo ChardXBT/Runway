@@ -209,6 +209,31 @@ def test_reconnecting_one_alternate_account_leaves_the_other_token_intact(oauth_
     assert store.load(second_row.token_ref).access_token == "access-second"
 
 
+def test_reconnect_fails_closed_when_the_bound_account_row_is_gone(oauth_env) -> None:
+    with TestClient(oauth_env.app, base_url="http://127.0.0.1:8000") as web:
+        oauth_env.provider_state.update(external_account_id="UCfirst", access_token="access-first")
+        assert _complete_connect(web).status_code == 303
+        first = _single_account(oauth_env.database)
+        reconnect = web.post(f"/api/platforms/accounts/{first.id}/reconnect")
+        assert reconnect.status_code == 200
+        state = reconnect.json()["state"]
+        with oauth_env.database.session() as session:
+            row = session.get(ConnectedAccount, first.id)
+            assert row is not None
+            session.delete(row)
+        response = web.get(
+            "/api/platforms/youtube/oauth/callback",
+            params={"code": "auth-code", "state": state},
+            follow_redirects=False,
+        )
+        assert response.status_code == 303
+        assert "/accounts?error=wrong_account" in response.headers["location"]
+        with oauth_env.database.session() as session:
+            assert session.scalar(select(ConnectedAccount)) is None
+        store = TokenStore(oauth_env.settings.resolved_data_dir / "secrets")
+        assert store.load(first.token_ref).access_token == "access-first"
+
+
 def test_interrupted_token_write_does_not_create_a_connected_account(
     oauth_env, monkeypatch: pytest.MonkeyPatch
 ) -> None:

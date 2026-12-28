@@ -12,7 +12,7 @@ from sqlalchemy import func, select
 from runway.config import Settings
 from runway.db import initialize_database
 from runway.db.base import Database
-from runway.db.job_leases import lease_claim_fields, new_owner_token
+from runway.db.job_leases import LeaseLost, complete_stale_run, lease_claim_fields, new_owner_token
 from runway.db.models import (
     AccountMetricDay,
     AccountMetricSnapshot,
@@ -25,6 +25,7 @@ from runway.db.models import (
 )
 from runway.platforms.base import (
     AuthorizationExpired,
+    ContentItem,
     ProviderError,
     RateLimited,
 )
@@ -110,6 +111,48 @@ def test_second_run_is_idempotent_and_preserves_status(sync_env) -> None:
     # One mock_seed run from account creation plus the two manual runs.
     runs = _counts(database, SyncRun, account.id)
     assert runs == 3
+
+
+@pytest.mark.parametrize("corrupt_metadata", ["not-json{", "[]"])
+def test_sync_replaces_corrupt_account_metadata(sync_env, corrupt_metadata: str) -> None:
+    _settings, database, _registry, service = sync_env
+    account = _account(database, "youtube")
+    with database.session() as session:
+        record = session.get(ConnectedAccount, account.id)
+        assert record is not None
+        record.metadata_json = corrupt_metadata
+
+    run = service.run(account.id)
+
+    assert run.status == "completed"
+    with database.session() as session:
+        record = session.get(ConnectedAccount, account.id)
+        assert record is not None
+        metadata = json.loads(record.metadata_json or "{}")
+        assert isinstance(metadata, dict)
+        assert "raw" in metadata
+        assert "access_token" not in record.metadata_json
+        assert "refresh_token" not in record.metadata_json
+
+
+def test_sync_preserves_valid_existing_account_metadata(sync_env) -> None:
+    _settings, database, _registry, service = sync_env
+    account = _account(database, "youtube")
+    with database.session() as session:
+        record = session.get(ConnectedAccount, account.id)
+        assert record is not None
+        record.metadata_json = json.dumps({"keep": {"nested": True}, "scopes_source": "granted"})
+
+    run = service.run(account.id)
+
+    assert run.status == "completed"
+    with database.session() as session:
+        record = session.get(ConnectedAccount, account.id)
+        assert record is not None
+        metadata = json.loads(record.metadata_json or "{}")
+        assert metadata["keep"] == {"nested": True}
+        assert metadata["scopes_source"] == "granted"
+        assert "raw" in metadata
 
 
 def test_cursor_persisted_and_max_items_bound(tmp_path: Path) -> None:
@@ -486,3 +529,56 @@ def test_tiktok_comments_step_is_skipped_not_failed(sync_env) -> None:
     steps = json.loads(run.steps_json)
     comments_step = next(step for step in steps if step["step"] == "comments")
     assert comments_step["status"] == "skipped"
+
+
+def test_content_page_write_is_fenced_after_sync_recovery(sync_env) -> None:
+    _settings, database, _registry, service = sync_env
+    account = _account(database, "youtube")
+    owner = new_owner_token()
+    lease = lease_claim_fields(owner)
+    with database.session() as session:
+        run = SyncRun(
+            account_id=account.id,
+            trigger="manual",
+            status="running",
+            owner_token=owner,
+            heartbeat_at=lease["heartbeat_at"],
+            lease_expires_at=lease["lease_expires_at"],
+            lease_version=lease["lease_version"],
+        )
+        session.add(run)
+        session.flush()
+        run_id = run.id
+    item = ContentItem(
+        external_id="stale-write-check",
+        content_type="video",
+        title="must not commit",
+        published_at=datetime.now(UTC),
+        metrics={},
+        raw={},
+    )
+    with database.session() as session:
+        assert complete_stale_run(
+            session,
+            SyncRun,
+            run_id,
+            owner_token=owner,
+            lease_version=1,
+            values={"status": "failed", "completed_at": datetime.now(UTC)},
+        )
+
+    with pytest.raises(LeaseLost):
+        service._store_content_page(
+            account.id,
+            "youtube",
+            [item],
+            lease=(run_id, owner),
+        )
+
+    with database.session() as session:
+        assert (
+            session.scalar(
+                select(PlatformContent).where(PlatformContent.external_id == "stale-write-check")
+            )
+            is None
+        )

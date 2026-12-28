@@ -46,6 +46,7 @@ export function ContentDetailView({ detail }: { detail: ContentDetail }) {
       const params = new URLSearchParams({ q: query, limit: "8" });
       const response = await fetch(`${API_URL}/api/content?${params}`, {
         cache: "no-store",
+        signal: AbortSignal.timeout(15_000),
       });
       const payload = await readApiJson(response, {
         validate: isContentListResponse,
@@ -142,6 +143,7 @@ export function ContentDetailView({ detail }: { detail: ContentDetail }) {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ group_id: null }),
+        signal: AbortSignal.timeout(15_000),
       });
       await readApiJson(response, {
         validate: (value): value is { id: number } =>
