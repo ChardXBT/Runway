@@ -3,9 +3,8 @@ from __future__ import annotations
 import hashlib
 import json
 
-from PIL import Image
-
 import pytest
+from PIL import Image
 from pydantic import ValidationError
 from sqlalchemy import select
 
@@ -118,7 +117,9 @@ def _seed_slate(
             editorial_brief_json=json.dumps({"content_mode": "poll"}),
             raw_output_json="{}",
             generation_configuration_json="{}",
-            configuration_hash=hashlib.sha256(f"rerank-{num_eligible}-{add_fatigue}".encode()).hexdigest(),
+            configuration_hash=hashlib.sha256(
+                f"rerank-{num_eligible}-{add_fatigue}".encode()
+            ).hexdigest(),
             status="completed",
         )
         session.add(slate)
@@ -200,7 +201,9 @@ def test_content_mode_and_config_helpers(database: Database, settings: Settings)
         reranker._configuration_float("angle_repeat_penalty")
 
 
-def test_media_path_guard_rejects_escape_and_missing(database: Database, settings: Settings) -> None:
+def test_media_path_guard_rejects_escape_and_missing(
+    database: Database, settings: Settings
+) -> None:
     reranker = JointMultimodalReranker(database, settings=settings)
     escaped = _make_media("../../etc/passwd", "escaped")
     with pytest.raises(ValueError, match="escapes the configured data root"):
@@ -252,7 +255,9 @@ def test_shadow_evaluate_persists_run_and_updates_candidates(
         assert run.status == "shadow_completed"
         assert json.loads(run.final_order_json) == final_order
         rows = session.scalars(
-            select(CaptionCandidateRecord).where(CaptionCandidateRecord.caption_slate_id == slate_id)
+            select(CaptionCandidateRecord).where(
+                CaptionCandidateRecord.caption_slate_id == slate_id
+            )
         ).all()
         for row in rows:
             payload = json.loads(row.reranker_result_json)
