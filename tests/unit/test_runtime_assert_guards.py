@@ -19,9 +19,17 @@ def _assert_nodes_in_function(path: Path, func_name: str) -> list[ast.Assert]:
 
 def test_no_runtime_asserts_in_guarded_functions() -> None:
     root = Path(__file__).resolve().parents[2]
-    assert _assert_nodes_in_function(root / "src/runway/captions/exposures.py", "record_decision") == []
-    assert _assert_nodes_in_function(root / "src/runway/captions/preference_models.py", "train") == []
-    assert _assert_nodes_in_function(root / "src/runway/intelligence/reranking.py", "_optimize_slate") == []
+    assert (
+        _assert_nodes_in_function(root / "src/runway/captions/exposures.py", "record_decision")
+        == []
+    )
+    assert (
+        _assert_nodes_in_function(root / "src/runway/captions/preference_models.py", "train") == []
+    )
+    assert (
+        _assert_nodes_in_function(root / "src/runway/intelligence/reranking.py", "_optimize_slate")
+        == []
+    )
 
 
 def test_optimize_slate_raises_runtime_error_when_utilities_are_nan() -> None:

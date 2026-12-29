@@ -158,7 +158,9 @@ def test_capture_runs_and_fixture_routes(monkeypatch: pytest.MonkeyPatch) -> Non
     assert resp.status_code == 200
     assert resp.json() == {"latest": {"run_id": 7, "state": "completed"}}
 
-    resp2 = client.post("/api/capture/fixture", json={"resume": False, "max_posts": 5, "dry_run": True})
+    resp2 = client.post(
+        "/api/capture/fixture", json={"resume": False, "max_posts": 5, "dry_run": True}
+    )
     assert resp2.status_code == 200
     assert resp2.json() == {"status": "fixture_ok", "count": 5}
     assert capture.fixture_calls == [{"resume": False, "max_posts": 5, "dry_run": True}]
@@ -281,5 +283,10 @@ def test_catalog_status_verify_list_eligibility_and_detail(monkeypatch: pytest.M
 
     # LookupError -> 404
     catalog.raise_lookup = True
-    assert client.patch("/api/catalog/99/eligibility", json={"is_training_eligible": False}).status_code == 404
+    assert (
+        client.patch(
+            "/api/catalog/99/eligibility", json={"is_training_eligible": False}
+        ).status_code
+        == 404
+    )
     assert client.get("/api/catalog/99").status_code == 404
