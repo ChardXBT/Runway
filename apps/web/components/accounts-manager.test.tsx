@@ -108,6 +108,13 @@ describe("AccountsManager", () => {
     expect(screen.getByRole("alert")).toHaveTextContent(/could not store the authorization token/);
   });
 
+  it("maps a reconnect account mismatch to human copy", () => {
+    render(
+      <AccountsManager data={baseData} connected={null} errorCode="wrong_account" />,
+    );
+    expect(screen.getByRole("alert")).toHaveTextContent(/different account/);
+  });
+
   it("shows a success notice for ?connected=", () => {
     render(
       <AccountsManager data={baseData} connected="youtube" errorCode={null} />,

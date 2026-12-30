@@ -88,7 +88,7 @@ def test_0012_upgrade_and_downgrade_preserve_existing_rows(tmp_path: Path) -> No
         assert connection.execute(text("SELECT count(*) FROM proposals")).scalar_one() == 1
         assert (
             connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-            == "0018_agent_run_leases"
+            == "0019_oauth_reconnect_binding"
         )
     engine.dispose()
 
@@ -129,7 +129,7 @@ def test_0018_agent_run_lease_upgrade_and_downgrade_preserve_existing_runs(
         )
     engine.dispose()
 
-    command.upgrade(config, "head")
+    command.upgrade(config, "0018_agent_run_leases")
     engine = create_engine(settings.database_url)
     upgraded_columns = {
         column["name"] for column in inspect(engine).get_columns("intelligence_agent_runs")

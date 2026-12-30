@@ -7184,6 +7184,13 @@
           },
           {
             "default": null,
+            "name": "expected_account_id",
+            "nullable": true,
+            "primary_key": 0,
+            "type": "INTEGER"
+          },
+          {
+            "default": null,
             "name": "expires_at",
             "nullable": false,
             "primary_key": 0,
@@ -11778,7 +11785,7 @@
     }
   },
   "contract_version": "runway-schema-contract-v1",
-  "fingerprint": "b2dd8a811821441cd098346cfbb7088136a3bc3acb6216f5840fb1658a19f087",
-  "migration": "0018_agent_run_leases",
+  "fingerprint": "c5e0905f62637511fd194a70ef490babcebafee712d45143ebd2857f3d87e49d",
+  "migration": "0019_oauth_reconnect_binding",
   "table_count": 68
 }

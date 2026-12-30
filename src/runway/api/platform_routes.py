@@ -74,6 +74,10 @@ INSTAGRAM_KNOWN_SCOPES = (
 _PROVIDER_REVOCATION_OUTCOMES = frozenset({"revoked", "unsupported", "failed", "local_only"})
 
 
+class OAuthAccountMismatch(Exception):
+    """The OAuth identity is not the connected account a reconnect was issued for."""
+
+
 def _metadata_dict(raw: str | None) -> dict[str, object]:
     return metadata_dict(raw)
 
@@ -317,6 +321,7 @@ def build_platform_router(database: Database, settings: Settings) -> APIRouter:
         token: TokenSet,
         scopes: list[str],
         scopes_source: str = "granted",
+        expected_account_id: int | None = None,
     ) -> ConnectedAccount:
         provider = registry.provider(platform)
         identity = provider.fetch_identity(token)
@@ -329,6 +334,17 @@ def build_platform_router(database: Database, settings: Settings) -> APIRouter:
         # reconciliation prunes), never a connected row without usable token
         # bytes. The token-store lock also serializes this swap with disconnect.
         with registry.token_store.locked():
+            if expected_account_id is not None:
+                with database.session() as session:
+                    expected = session.get(ConnectedAccount, expected_account_id)
+                if (
+                    expected is None
+                    or expected.platform != platform.value
+                    or expected.external_account_id != identity.external_account_id
+                ):
+                    raise OAuthAccountMismatch(
+                        "OAuth identity does not match the reconnect account"
+                    )
             registry.token_store.store(token_ref, token)
             try:
                 with database.session() as session:
@@ -425,7 +441,9 @@ def build_platform_router(database: Database, settings: Settings) -> APIRouter:
 
     # ---------------------------------------------------------------- OAuth
 
-    def _issue_connect(platform: Platform) -> dict[str, object]:
+    def _issue_connect(
+        platform: Platform, expected_account_id: int | None = None
+    ) -> dict[str, object]:
         if settings.platform_provider == "mock":
             raise HTTPException(
                 status_code=400,
@@ -442,6 +460,7 @@ def build_platform_router(database: Database, settings: Settings) -> APIRouter:
             platform,
             redirect_uri=registry.redirect_uri(platform),
             use_pkce=use_pkce,
+            expected_account_id=expected_account_id,
         )
         authorization_url = provider.authorization_url(
             state=issued.state,
@@ -493,7 +512,15 @@ def build_platform_router(database: Database, settings: Settings) -> APIRouter:
                 code_verifier=record.code_verifier,
             )
             try:
-                _persist_connection(parsed, token, token.scopes)
+                _persist_connection(
+                    parsed,
+                    token,
+                    token.scopes,
+                    expected_account_id=record.expected_account_id,
+                )
+            except OAuthAccountMismatch:
+                logger.warning("oauth reconnect identity mismatch for %s", platform)
+                return fail("wrong_account")
             except TokenStoreError:
                 logger.warning("oauth token persistence failed for %s", platform, exc_info=True)
                 return fail("token_storage_failed")
@@ -647,7 +674,7 @@ def build_platform_router(database: Database, settings: Settings) -> APIRouter:
     @router.post("/platforms/accounts/{account_id}/reconnect")
     def reconnect(account_id: DatabaseId) -> dict[str, object]:
         account = _account_or_404(account_id)
-        return _issue_connect(Platform(account.platform))
+        return _issue_connect(Platform(account.platform), expected_account_id=account.id)
 
     @router.post("/platforms/accounts/{account_id}/sync")
     def sync_account(account_id: DatabaseId) -> Response:
